@@ -15,6 +15,7 @@
 #   GAME_PORT     default 3979
 #   SERVER_NAME   default "arena"
 #   HEIGHTMAP     optional heightmap PNG for a real-world map (else random)
+#   GS_NAME       optional GameScript name (default: "Nutz Bridge: arena")
 set -euo pipefail
 
 OTTD_DIR="${OTTD_DIR:-$HOME/Documents/OpenTTD}"
@@ -22,6 +23,7 @@ ADMIN_PW="${ADMIN_PW:-nutzarena}"
 ADMIN_PORT="${ADMIN_PORT:-3977}"
 GAME_PORT="${GAME_PORT:-3979}"
 SERVER_NAME="${SERVER_NAME:-arena}"
+GS_NAME="${GS_NAME:-Nutz Bridge: arena}"
 # Public multiplayer: PUBLIC=1 registers with OpenTTD's Game Coordinator, which
 # NAT-punches so remote human clients can join by invite code (no port-forward).
 # PUBLIC=2 = invite-only. Agents do NOT use this — they connect over HTTP MCP
@@ -48,11 +50,12 @@ if [ ! -x "$OTTD_BIN" ]; then
   fi
 fi
 say "OpenTTD: $("$OTTD_BIN" --help 2>&1 | head -1)"
+say "OpenGFX: $OPENGFX_VER"
 
 # 2. Base graphics (brew cask ships NONE — the #1 gotcha) ------------------
 mkdir -p "$OTTD_DIR/baseset"
 if ! ls "$OTTD_DIR"/baseset/*/*.obg >/dev/null 2>&1 && ! ls "$OTTD_DIR"/baseset/opengfx* >/dev/null 2>&1; then
-  say "No base graphics — downloading OpenGFX $OPENGFX_VER…"
+  say "No base graphics — downloading OpenGFX $OPENGFX_VER …"
   TMP="$(mktemp -d)"
   curl -sL -o "$TMP/opengfx.zip" "https://cdn.openttd.org/opengfx-releases/$OPENGFX_VER/opengfx-$OPENGFX_VER-all.zip"
   unzip -oq "$TMP/opengfx.zip" -d "$TMP"
@@ -96,10 +99,14 @@ PY
 # slot lines ("none" = empty; replace with the script's GetName()).
 CFG="$OTTD_DIR/openttd.cfg"
 say "Writing config with admin port + AI + GameScript…"
-python3 - "$CFG" "$ADMIN_PW" "$ADMIN_PORT" "$SERVER_NAME" "$PUBLIC" "$MAX_COMPANIES" "$MAX_CLIENTS" "$SERVER_PASSWORD" <<'PY'
+python3 - "$CFG" "$ADMIN_PW" "$ADMIN_PORT" "$SERVER_NAME" \
+  "$PUBLIC" "$MAX_COMPANIES" "$MAX_CLIENTS" "$SERVER_PASSWORD" \
+  "$GS_NAME" <<'PY'
 import sys, re, os
+
 cfg, pw, port, name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 public, max_co, max_cl, srv_pw = sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8]
+gs_name = sys.argv[9]
 s = open(cfg).read() if os.path.exists(cfg) else ""
 
 def set_kv(s, section, key, val):
@@ -139,7 +146,7 @@ def set_section(s, name, body):
     return pat.sub(block, s, count=1) if ("[" + name + "]") in s else s.rstrip() + f"\n\n{block}"
 
 s = set_section(s, "ai_players", '"Nutz Executor" = \nnone = \nnone = \nnone = ')
-s = set_section(s, "game_scripts", '"Nutz Bridge: arena" = ')
+s = set_section(s, "game_scripts", f'"{gs_name}" = ')
 
 open(cfg, "w").write(s)
 print("config written:", cfg)
