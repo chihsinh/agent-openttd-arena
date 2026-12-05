@@ -248,7 +248,7 @@ TOOLS = [
     },
     {
         "name": "list_towns",
-        "description": "Top towns by population, with x/y tile coordinates.",
+        "description": "Map width and top towns by population, with x/y tile coordinates.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -406,9 +406,20 @@ def call_tool(name: str, args: dict) -> dict:
     c = get_client()
     if name == "game_state":
         gs = c.get_gs_state() or {}
+        companies = []
+        for gs_company in (gs.get("companies") or []):
+            company = dict(gs_company)
+            admin_company = c.companies.get(company["id"])
+
+            if admin_company is None or "money" not in admin_company or "loan" not in admin_company:
+                raise RuntimeError(f"Admin finance data not ready for company {company['id']}")
+
+            company["money"] = admin_company["money"]
+            company["loan"] = admin_company["loan"]
+            companies.append(company)
         return _text({
             "date": f"{gs.get('year')}.{gs.get('month'):02d}" if gs.get("year") else None,
-            "companies": gs.get("companies") or [],
+            "companies": companies,
             "vehicles": gs.get("vehicles") or [],
             "stations": gs.get("stations") or [],
             "towns_top_5": (gs.get("towns_top") or [])[:5],
@@ -419,9 +430,28 @@ def call_tool(name: str, args: dict) -> dict:
         return _text(gs.get("companies") or [])
     if name == "list_towns":
         gs = c.get_gs_state() or {}
-        towns = gs.get("towns_top") or []
+        map_width = int((gs.get("map") or {}).get("sizeX") or 0)
+        if map_width <= 0:
+            raise RuntimeError("Game state is missing a valid map.sizeX")
+
         limit = int(args.get("limit", 10))
-        return _text(towns[:limit])
+        towns = []
+
+        for town in (gs.get("towns_top") or [])[:limit]:
+            if "tile" not in town:
+                raise RuntimeError(f"Town is missing its tile: {town}")
+
+            tile = int(town["tile"])
+            towns.append({
+                **town,
+                "x": tile % map_width,
+                "y": tile // map_width,
+            })
+
+        return _text({
+            "map_width": map_width,
+            "towns": towns,
+        })
     if name == "list_vehicles":
         gs = c.get_gs_state() or {}
         return _text(gs.get("vehicles") or [])
