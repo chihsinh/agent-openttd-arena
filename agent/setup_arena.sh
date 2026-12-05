@@ -127,12 +127,12 @@ for sec, k, v in [
     ("network", "allow_insecure_admin_login", "true"),
     ("network", "server_name", name),
     ("network", "server_game_type", public),   # 0=LAN/local, 1=public, 2=invite-only
-    ("network", "max_companies", max_co),
+    ("network", "max_companies", "1"),
     ("network", "max_clients", max_cl),
     ("network", "server_password", srv_pw),
     ("network", "autoclean_companies", "false"),
     ("ai", "ai_in_multiplayer", "true"),
-    ("difficulty", "max_no_competitors", max_co),
+    ("difficulty", "max_no_competitors", "0"),
 ]:
     s = set_kv(s, sec, k, v)
 
