@@ -10,7 +10,8 @@ Tools:
     list_stations      - all stations (id, name, tile)
     list_vehicles      - all vehicles with profit_ty / profit_ly
     game_state         - one-shot snapshot of everything
-    dispatch_route     - plan + dispatch an intra-town or pair route
+    Executor actions   - build roads/stops/depots, buy/clone buses, and
+                         manage vehicle orders and state
     fund_town          - PerformTownAction TOWN_ACTION_FUND_BUILDINGS
     send_chat          - broadcast message in game chat
     pause / unpause    - game control via rcon
@@ -28,7 +29,7 @@ Configure for Claude Desktop in `claude_desktop_config.json`:
       }
     }
 
-Then ask Claude: "list towns" / "build a route in Chino" / etc.
+Then ask Claude to inspect the map or request a single road segment.
 """
 from __future__ import annotations
 
@@ -48,11 +49,6 @@ try:
     from admin_client import OpenTTDAdminClient
 except ModuleNotFoundError:
     from .admin_client import OpenTTDAdminClient  # type: ignore
-
-try:
-    from .planner import plan_route
-except ImportError:
-    from planner import plan_route  # type: ignore
 
 try:
     from . import x402_gate
@@ -227,9 +223,104 @@ def get_client() -> OpenTTDAdminClient:
         return _client
 
 
+_action_id_lock = threading.Lock()
+_action_dispatch_lock = threading.Lock()
+_next_action_id_value = int(time.time()) % 2_000_000_000
+ACTION_RESULT_TIMEOUT_S = 20.0
+
+
+def _next_action_id() -> int:
+    """Return a positive Squirrel-safe action ID, unique within this process."""
+    global _next_action_id_value
+    with _action_id_lock:
+        _next_action_id_value = (_next_action_id_value + 1) % 2_000_000_000
+        return _next_action_id_value
+
+
+def _wait_for_action_result(client: OpenTTDAdminClient,
+                            action_id: int,
+                            timeout_s: float = ACTION_RESULT_TIMEOUT_S) -> dict | None:
+    """Wait for the GameScript to forward this action's Executor result."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        for event in client.drain_gs_events():
+            if event.get("id") != action_id:
+                continue
+            if event.get("kind") in ("action_result", "err"):
+                return event
+        time.sleep(0.05)
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
+
+EXECUTOR_ACTIONS: dict[str, dict[str, Any]] = {
+    "build_road_segment": {
+        "code": "RS",
+        "description": "Build exactly one road segment between adjacent map tiles.",
+        "arguments": {
+            "from": "Starting tile index",
+            "to": "Adjacent destination tile index",
+        },
+    },
+    "build_bus_stop": {
+        "code": "BS",
+        "description": "Build a bus stop at tile, facing the adjacent front tile.",
+        "arguments": {
+            "tile": "Bus stop tile",
+            "front": "Adjacent road tile in front of the stop",
+        },
+    },
+    "build_depot": {
+        "code": "BD",
+        "description": "Build a road vehicle depot at tile, facing the adjacent front tile.",
+        "arguments": {
+            "tile": "Depot tile",
+            "front": "Adjacent road tile in front of the depot",
+        },
+    },
+    "buy_bus": {
+        "code": "BB",
+        "description": "Buy one bus of engine ID engine at depot tile.",
+        "arguments": {
+            "depot": "Depot tile",
+            "engine": "Buildable bus engine ID",
+        },
+    },
+    "clone_bus": {
+        "code": "CL",
+        "description": "Clone vehicle into depot, keeping its orders.",
+        "arguments": {
+            "depot": "Depot tile",
+            "vehicle": "Existing vehicle ID to clone",
+        },
+    },
+    "add_full_load_order": {
+        "code": "OF",
+        "description": "Append a full-load order for station to vehicle.",
+        "arguments": {
+            "vehicle": "Vehicle ID",
+            "station": "Station ID",
+        },
+    },
+    "start_stop_vehicle": {
+        "code": "SS",
+        "description": "Start or stop a vehicle.",
+        "arguments": {"vehicle": "Vehicle ID"},
+    },
+    "send_vehicle_to_depot": {
+        "code": "SD",
+        "description": "Send a vehicle to its depot.",
+        "arguments": {"vehicle": "Vehicle ID"},
+    },
+    "sell_vehicle": {
+        "code": "SV",
+        "description": "Sell a vehicle while it is in a depot.",
+        "arguments": {"vehicle": "Vehicle ID"},
+    },
+}
 
 TOOLS = [
     {
@@ -266,24 +357,6 @@ TOOLS = [
         "name": "list_stations",
         "description": "All stations on the map (id, name, tile).",
         "inputSchema": {"type": "object", "properties": {}},
-    },
-    {
-        "name": "dispatch_route",
-        "description": "Plan and dispatch a bus route as a blueprint. "
-                       "Same town for from + to triggers intra-town mode "
-                       "(2 stations within the same town, mirrors a working "
-                       "manual pattern). Different towns dispatch a pair "
-                       "route. The Nutz Executor AI consumes the blueprint "
-                       "and builds the infrastructure.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "from_town": {"type": "string", "description": "Town name"},
-                "to_town": {"type": "string", "description": "Town name (same as from for intra-town)"},
-                "job_id": {"type": "integer", "description": "Unique job id (pick > 1000)", "default": 1001},
-            },
-            "required": ["from_town", "to_town"],
-        },
     },
     {
         "name": "fund_town",
@@ -388,6 +461,26 @@ TOOLS = [
     },
 ]
 
+for action_name, action in EXECUTOR_ACTIONS.items():
+    properties = {
+        argument: {"type": "integer", "description": description}
+        for argument, description in action["arguments"].items()
+    }
+    TOOLS.append({
+        "name": action_name,
+        "description": (
+            f"{action['description']} The bridge queues this for the Nutz "
+            "Executor AI and returns its result. The game must be unpaused "
+            "while the Executor runs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": list(action["arguments"]),
+            "additionalProperties": False,
+        },
+    })
+
 
 def call_tool(name: str, args: dict) -> dict:
     """Run a tool by name. Returns the MCP result content shape."""
@@ -458,17 +551,52 @@ def call_tool(name: str, args: dict) -> dict:
     if name == "list_stations":
         gs = c.get_gs_state() or {}
         return _text(gs.get("stations") or [])
-    if name == "dispatch_route":
-        gs = c.get_gs_state() or {}
-        bp, notes = plan_route(gs, args["from_town"], args["to_town"],
-                               job_id=int(args.get("job_id", 1001)))
-        if bp is None:
-            return _text({"ok": False, "reason": notes})
-        c.send_gs(bp.to_admin_cmd())
-        return _text({"ok": True, "notes": notes,
-                      "blueprint": {"job_id": bp.job_id,
-                                    "stations": [list(bp.station_a), list(bp.station_b)],
-                                    "path_len": len(bp.path)}})
+    if name in EXECUTOR_ACTIONS:
+        action = EXECUTOR_ACTIONS[name]
+        required_args = set(action["arguments"])
+        missing_args = required_args - args.keys()
+        extra_args = args.keys() - required_args
+        if missing_args:
+            return _text({
+                "ok": False,
+                "error": f"missing required arguments: {', '.join(sorted(missing_args))}",
+            })
+        if extra_args:
+            return _text({
+                "ok": False,
+                "error": f"unexpected arguments: {', '.join(sorted(extra_args))}",
+            })
+
+        action_args = {}
+        for key in action["arguments"]:
+            value = args[key]
+            if (not isinstance(value, int) or isinstance(value, bool) or
+                    value < 0 or value > 2_147_483_647):
+                return _text({
+                    "ok": False,
+                    "error": f"{key} must be a non-negative 32-bit integer",
+                })
+            action_args[key] = value
+
+        with _action_dispatch_lock:
+            action_id = _next_action_id()
+            # The Executor and bridge support one pending action at a time.
+            c.drain_gs_events()
+            request = {
+                "cmd": "action",
+                "id": action_id,
+                "op": name,
+                **action_args,
+            }
+            c.send_gs(json.dumps(request))
+            result = _wait_for_action_result(c, action_id)
+        if result is None:
+            return _text({
+                "ok": False,
+                "id": action_id,
+                "error": f"timed out waiting {ACTION_RESULT_TIMEOUT_S:g}s for Executor result",
+            })
+        return _text(result)
     if name == "fund_town":
         # Funding is an in-game AI action; without an AI in a company we can't
         # call PerformTownAction directly. Recommend via chat instead.

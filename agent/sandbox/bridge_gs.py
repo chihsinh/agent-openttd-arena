@@ -1,7 +1,7 @@
 """Generate a per-scenario merged GameScript: nutz_bridge + town loader.
 
 OpenTTD allows ONLY ONE GameScript per game, so to get both:
-  - the LLM/admin-port bridge (state push, sign mailbox, blueprint cmd)
+  - the LLM/admin-port bridge (state push, primitive action mailbox)
   - auto-founded real-world towns at game start
 
 we must combine them into a single GS per scenario. This module clones
@@ -56,7 +56,7 @@ def generate_bridge_with_towns(towns: List[dict],
     info = f'''class {class_info} extends GSInfo {{
     function GetAuthor()      {{ return "Nutz"; }}
     function GetName()        {{ return "Nutz Bridge: {handle}"; }}
-    function GetDescription() {{ return "Nutz Bridge (LLM admin-port + sign mailbox + blueprint cmd) PLUS auto-founds {len(towns)} real-world towns at game start."; }}
+    function GetDescription() {{ return "Nutz Bridge (LLM admin-port + action mailbox) PLUS auto-founds {len(towns)} real-world towns at game start."; }}
     function GetVersion()     {{ return 1; }}
     function GetDate()        {{ return "2026-04-26"; }}
     function CreateInstance() {{ return "{class_main}"; }}
@@ -82,15 +82,12 @@ RegisterGS({class_info}());
  * One GameScript per game = combines:
  *   1. One-shot town founder (this file) - inlines {len(towns)} real-world
  *      towns and calls GSTown.FoundTown for each at startup.
- *   2. Nutz bridge loop - state push to admin port, sign mailbox cmds,
- *      blueprint dispatch (mirrors ottd_user/game/nutz_bridge/main.nut).
+ *   2. Nutz bridge loop - state push to admin port and primitive action
+ *      requests via mailbox signs.
  *
- * Crucially: founding is INTERLEAVED with PushState so the admin port
- * sees state from tick 1, even while towns are still being placed. The
- * old "found everything first, then enter loop" pattern blocked
- * c.get_gs_state() forever and caused plan_route to fail with "no towns
- * in gs state". Any throw in founding is caught so the bridge loop keeps
- * running.
+ * Founding is INTERLEAVED with PushState so the admin port sees state
+ * while towns are still being placed. Any throw in founding is caught so
+ * the bridge loop keeps running.
  *
  * API 15. Tile math: Clockwise heightmap rotation. Set No. of towns=Off
  * in World Generation so OpenTTD doesn't add random towns on top.
@@ -102,12 +99,11 @@ class {class_main} extends GSController {{
     init_index = 0;
     init_placed = 0;
     init_failed = 0;
+    pending_action_id = "";
 
     function Start() {{
         GSLog.Info("Nutz Bridge+Towns '{handle}': starting bridge loop, will found {len(towns)} towns in background.");
-        /* Push state IMMEDIATELY so admin port has scenario context even
-         * before any town is founded. plan_route would otherwise fail with
-         * "no towns in gs state" while founding is in progress. */
+        /* Push state immediately, before town founding begins. */
         try {{ this.PushState(); }} catch (e) {{ GSLog.Error("first push: " + e); }}
         while (true) {{
             try {{ this.FoundNextTowns(8); }} catch (e) {{ GSLog.Error("found: " + e); this.init_done = true; }}
@@ -205,6 +201,9 @@ class {class_main} extends GSController {{
             if (GSCompany.ResolveCompanyID(c) == GSCompany.COMPANY_INVALID) continue;
             local name = GSCompany.GetName(c);
             local pres = GSCompany.GetPresidentName(c);
+            if (name != null && name.len() >= 4 && name.slice(0, 4) == "N:R:") {{
+                this.ForwardActionResult(name, pres);
+            }}
             data.companies.append({{
                 id = c,
                 name = (name == null ? "" : name),
@@ -290,49 +289,192 @@ class {class_main} extends GSController {{
 
     function ProcessAdminCmd(obj) {{
         local cmd = obj["cmd"];
-        if (cmd == "build" && obj.rawin("from") && obj.rawin("to")) {{
-            local tile = GSMap.GetTileIndex(1, 1);
-            local text = "NUTZ:build:" + obj["from"] + ":" + obj["to"];
-            GSSign.BuildSign(tile, text);
-            GSAdmin.Send({{ kind = "ack", cmd = cmd, text = text }});
-        }} else if (cmd == "blueprint") {{
-            this.PlaceBlueprint(obj);
-        }} else if (cmd == "clear") {{
-            local sl = GSSignList();
-            foreach (s, _ in sl) {{
-                local n = GSSign.GetName(s);
-                if (n != null && n.len() >= 5 && n.slice(0,5) == "NUTZ:") {{
-                    GSSign.RemoveSign(s);
-                }}
-            }}
-            GSAdmin.Send({{ kind = "ack", cmd = cmd }});
+        if (cmd == "action") {{
+            this.QueueExecutorAction(obj);
+        }} else {{
+            GSAdmin.Send({{ kind = "err", cmd = cmd,
+                            reason = "unsupported command" }});
         }}
     }}
 
-    function PlaceBlueprint(obj) {{
-        if (!obj.rawin("job"))      {{ GSAdmin.Send({{ kind = "err", cmd = "blueprint", reason = "no job" }}); return; }}
-        if (!obj.rawin("stations")) {{ GSAdmin.Send({{ kind = "err", cmd = "blueprint", reason = "no stations" }}); return; }}
-        if (!obj.rawin("path"))     {{ GSAdmin.Send({{ kind = "err", cmd = "blueprint", reason = "no path" }}); return; }}
-        if (!obj.rawin("depot"))    {{ GSAdmin.Send({{ kind = "err", cmd = "blueprint", reason = "no depot" }}); return; }}
-        local job = obj["job"];
-        local job_str = "" + job;
-        local stations = obj["stations"];
-        local path = obj["path"];
-        local depot = obj["depot"];
-        local engine = -1;
-        if (obj.rawin("engine")) engine = obj["engine"];
-        local placed = 0;
-        local sa = stations[0]; local sb = stations[1];
-        local tA = sa[0]; local fA = sa[1];
-        local tB = sb[0]; local fB = sb[1];
-        local tD = depot[0]; local fD = depot[1];
-        if (GSSign.BuildSign(tA, "NUTZ:bp:" + job_str + ":S:fr=" + fA + ":eg=" + engine)) placed++;
-        if (GSSign.BuildSign(tB, "NUTZ:bp:" + job_str + ":E:fr=" + fB)) placed++;
-        if (GSSign.BuildSign(tD, "NUTZ:bp:" + job_str + ":D:fr=" + fD)) placed++;
-        for (local i = 0; i < path.len(); i++) {{
-            if (GSSign.BuildSign(path[i], "NUTZ:bp:" + job_str + ":W:" + i)) placed++;
+    function QueueExecutorAction(obj) {{
+        local request_id = obj.rawin("id") ? obj["id"] : -1;
+        if (!obj.rawin("id") || !obj.rawin("op")) {{
+            GSAdmin.Send({{ kind = "err", cmd = "action",
+                            id = request_id,
+                            reason = "requires id and op" }});
+            return;
         }}
-        GSAdmin.Send({{ kind = "ack", cmd = "blueprint", job = job, placed = placed }});
+        if (typeof obj["op"] != "string") {{
+            GSAdmin.Send({{ kind = "err", cmd = "action",
+                            id = request_id, reason = "op must be a string" }});
+            return;
+        }}
+        local actions = {{
+            build_road_segment = {{ code = "RS", arguments = ["from", "to"] }},
+            build_bus_stop = {{ code = "BS", arguments = ["tile", "front"] }},
+            build_depot = {{ code = "BD", arguments = ["tile", "front"] }},
+            buy_bus = {{ code = "BB", arguments = ["depot", "engine"] }},
+            clone_bus = {{ code = "CL", arguments = ["depot", "vehicle"] }},
+            add_full_load_order = {{ code = "OF", arguments = ["vehicle", "station"] }},
+            start_stop_vehicle = {{ code = "SS", arguments = ["vehicle"] }},
+            send_vehicle_to_depot = {{ code = "SD", arguments = ["vehicle"] }},
+            sell_vehicle = {{ code = "SV", arguments = ["vehicle"] }}
+        }};
+        if (!(obj["op"] in actions)) {{
+            GSAdmin.Send({{ kind = "err", cmd = "action",
+                            id = request_id, reason = "unsupported operation" }});
+            return;
+        }}
+        if (typeof obj["id"] != "integer" ||
+            obj["id"] < 0 || obj["id"] > 2147483647) {{
+            GSAdmin.Send({{ kind = "err", cmd = "action",
+                            id = request_id,
+                            reason = "id must be a non-negative 32-bit integer" }});
+            return;
+        }}
+        if (this.pending_action_id != "") {{
+            GSAdmin.Send({{ kind = "err", cmd = "action",
+                            id = obj["id"], reason = "another action is pending" }});
+            return;
+        }}
+
+        local action = actions[obj["op"]];
+        foreach (key, _ in obj) {{
+            if (key == "cmd" || key == "id" || key == "op") continue;
+            local known = false;
+            foreach (argument in action.arguments) {{
+                if (key == argument) {{ known = true; break; }}
+            }}
+            if (!known) {{
+                GSAdmin.Send({{ kind = "err", cmd = "action",
+                                id = obj["id"],
+                                reason = "unexpected argument: " + key }});
+                return;
+            }}
+        }}
+
+        local id = "" + obj["id"];
+        local names = ["N:A:" + id + ":" + action.code];
+        foreach (argument in action.arguments) {{
+            if (!obj.rawin(argument)) {{
+                GSAdmin.Send({{ kind = "err", cmd = "action",
+                                id = obj["id"],
+                                reason = "missing required argument: " + argument }});
+                return;
+            }}
+            local value = obj[argument];
+            if (typeof value != "integer" || value < 0 || value > 2147483647) {{
+                GSAdmin.Send({{ kind = "err", cmd = "action",
+                                id = obj["id"],
+                                reason = argument + " must be a non-negative 32-bit integer" }});
+                return;
+            }}
+            local name = "N:P:" + id + ":" + argument + ":" + value;
+            if (name.len() > 31) {{
+                GSAdmin.Send({{ kind = "err", cmd = "action",
+                                id = obj["id"], reason = "mailbox parameter is too long" }});
+                return;
+            }}
+            names.append(name);
+        }}
+
+        local tiles = this.FindMailboxTiles(names.len());
+        if (tiles == null) {{
+            GSAdmin.Send({{ kind = "err", cmd = "action",
+                            id = obj["id"], reason = "no free mailbox sign tiles" }});
+            return;
+        }}
+
+        for (local i = 0; i < names.len(); i++) {{
+            local sign_id = GSSign.BuildSign(tiles[i], names[i]);
+            if (!GSSign.IsValidSign(sign_id)) {{
+                this.RemoveActionSigns(id);
+                GSAdmin.Send({{kind = "err", cmd = "action",
+                            id = obj["id"], reason = "failed to place mailbox signs"}});
+                return;
+            }}
+        }}
+
+        this.pending_action_id = id;
+        GSAdmin.Send({{ kind = "action_queued", id = obj["id"] }});
+    }}
+
+    function FindMailboxTiles(count) {{
+        local occupied = {{}};
+        foreach (sid, _ in GSSignList()) {{
+            occupied[GSSign.GetLocation(sid)] <- true;
+        }}
+
+        local result = [];
+        local width = GSMap.GetMapSizeX();
+        local height = GSMap.GetMapSizeY();
+        local last_y = height - 1;
+        if (last_y > 4) last_y = 4;
+        for (local y = 1; y < last_y && result.len() < count; y++) {{
+            for (local x = 1; x < width - 1 && result.len() < count; x++) {{
+                local tile = GSMap.GetTileIndex(x, y);
+                if (!(tile in occupied)) result.append(tile);
+            }}
+        }}
+        return result.len() == count ? result : null;
+    }}
+
+    function RemoveActionSigns(id) {{
+        foreach (sid, _ in GSSignList()) {{
+            local name = GSSign.GetName(sid);
+            if (name == null) continue;
+            local parts = this.Split(name, ':');
+            if (parts.len() >= 3 && parts[0] == "N" &&
+                (parts[1] == "A" || parts[1] == "P") && parts[2] == id) {{
+                GSSign.RemoveSign(sid);
+            }}
+        }}
+    }}
+
+    function ForwardActionResult(name, president) {{
+        if (name == null || name.len() < 4 || name.slice(0, 4) != "N:R:") return;
+        local parts = this.Split(name, ':');
+        if (parts.len() != 6 || parts[0] != "N" || parts[1] != "R") return;
+
+        local id = parts[2];
+        if (id != this.pending_action_id) return;
+
+        this.RemoveActionSigns(id);
+        this.pending_action_id = "";
+        local ok = parts[3] == "1";
+        local result = {{
+            kind = "action_result",
+            id = id.tointeger(),
+            ok = ok,
+            code = parts[4].tointeger(),
+            value = parts[5].tointeger()
+        }};
+        if (!ok) {{
+            local error = president;
+            if (error != null && error.len() >= 6 &&
+                error.slice(0, 6) == "Nutz: ") {{
+                error = error.slice(6);
+            }}
+            if (error == null || error == "Blueprint Builder" || error == "Nutz Executor") {{
+                error = "Executor action failed without a reason";
+            }}
+            result.error <- error;
+        }}
+        GSAdmin.Send(result);
+    }}
+
+    function Split(s, sep) {{
+        local out = [];
+        local start = 0;
+        for (local i = 0; i < s.len(); i++) {{
+            if (s[i] == sep) {{
+                out.append(s.slice(start, i));
+                start = i + 1;
+            }}
+        }}
+        out.append(s.slice(start));
+        return out;
     }}
 }}
 '''

@@ -87,40 +87,102 @@ def mcp_tool(name, arguments=None):
     return tool_result
 
 tools = [
-    # {
-    #     "type": "function",
-    #     "function": {
-    #         "name": "game_state",
-    #         "description": "Read the live OpenTTD state.",
-    #         "parameters": {"type": "object", "properties": {}},
-    #     },
-    # },
     {
         "type": "function",
         "function": {
-            "name": "list_towns",
-            "description": "Get map width and list top towns by population in the game, with x/y tile coordinates.",
+            "name": "build_road_segment",
+            "description": "Build exactly one road segment between adjacent map tiles.",
             "parameters": {"type": "object", "properties": {
-                "limit": {"type": "integer", "description": "Max towns to return", "default": 100},
-            }},
+                "from": {"type": "integer", "description": "The starting tile of the road segment"},
+                "to": {"type": "integer", "description": "The ending tile of the road segment"},
+            }, "required": ["from", "to"]},
         }
     },
     {
         "type": "function",
         "function": {
-            "name": "dispatch_route",
-            "description": "Dispatch a bus route blueprint. The distance between towns should be larger than 6 tiles and smaller than 60 tiles. ",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "from_town": {"type": "string"},
-                    "to_town": {"type": "string"},
-                    "job_id": {"type": "integer"},
-                },
-                "required": ["from_town", "to_town"],
-            },
-        },
-    }
+            "name": "build_bus_stop",
+            "description": "Build a bus stop at tile, facing the adjacent front tile.",
+            "parameters": {"type": "object", "properties": {
+                "tile": {"type": "integer", "description": "Bus stop tile"},
+                "front": {"type": "integer", "description": "Adjacent road tile in front of the stop"},
+            }, "required": ["tile", "front"]},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "build_depot",
+            "description": "Build a road vehicle depot at tile, facing the adjacent front tile.",
+            "parameters": {"type": "object", "properties": {
+                "tile": {"type": "integer", "description": "Depot tile"},
+                "front": {"type": "integer", "description": "Adjacent road tile in front of the depot"},
+            }, "required": ["tile", "front"]},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "buy_bus",
+            "description": "Buy one bus of engine ID engine at depot tile.",
+            "parameters": {"type": "object", "properties": {
+                "depot": {"type": "integer", "description": "Depot tile"},
+                "engine": {"type": "integer", "description": "Buildable bus engine ID"},
+            }, "required": ["depot", "engine"]},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "clone_bus",
+            "description": "Clone vehicle into depot, keeping its orders.",
+            "parameters": {"type": "object", "properties": {
+                "depot": {"type": "integer", "description": "Depot tile"},
+                "vehicle": {"type": "integer", "description": "Existing vehicle ID to clone"},
+            }, "required": ["depot", "vehicle"]},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "add_full_load_order",
+            "description": "Append a full-load order for station to vehicle.",
+            "parameters": {"type": "object", "properties": {
+                "vehicle": {"type": "integer", "description": "Vehicle ID"},
+                "station": {"type": "integer", "description": "Station ID"},
+            }, "required": ["vehicle", "station"]},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "start_stop_vehicle",
+            "description": "Start or stop a vehicle.",
+            "parameters": {"type": "object", "properties": {
+                "vehicle": {"type": "integer", "description": "Vehicle ID"},
+            }, "required": ["vehicle"]},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_vehicle_to_depot",
+            "description": "Send a vehicle to its depot.",
+            "parameters": {"type": "object", "properties": {
+                "vehicle": {"type": "integer", "description": "Vehicle ID"},
+            }, "required": ["vehicle"]},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "sell_vehicle",
+            "description": "Sell a vehicle while it is in a depot.",
+            "parameters": {"type": "object", "properties": {
+                "vehicle": {"type": "integer", "description": "Vehicle ID"},
+            }, "required": ["vehicle"]},
+        }
+    },
 ]
 
 client = OpenAI(
@@ -162,11 +224,9 @@ def wait_for_start_date(target_date, poll_interval_s=1, timeout_s=3600):
         )
 
     if current_index == target_index:
-        mcp_tool("pause")
-        state = mcp_tool("game_state")
         if state["date"] != target_date:
             raise RuntimeError(
-                f"Expected {target_date} after pausing, got {state['date']}"
+                f"Expected {target_date} when synchronizing, got {state['date']}"
             )
         return state
 
@@ -187,11 +247,9 @@ def wait_for_start_date(target_date, poll_interval_s=1, timeout_s=3600):
             )
 
         if current_index == target_index:
-            mcp_tool("pause")
-            state = mcp_tool("game_state")
             if state["date"] != target_date:
                 raise RuntimeError(
-                    f"Expected {target_date} after pausing, got {state['date']}"
+                    f"Expected {target_date} when synchronizing, got {state['date']}"
                 )
             return state
 
@@ -288,23 +346,21 @@ record_completed_quarter(starting_state, quarter_records)
 
 messages = [
     {"role": "system", "content":  (
-                    "You manage one OpenTTD company. "
+                    "You manage one OpenTTD company using the available Executor tools. "
                     f"Maximize {BENCHMARK_YEARS}-year company value while minimizing model cost."
-                    "dispatch route at least once per year."
-                    "Use the list_towns tool to find towns to connect with bus routes."
-                    "The distance between towns should be larger than 6 tiles and smaller than 60 tiles."
+                    "Each tool performs one primitive action and waits for its result; keep the game unpaused "
+                    "while the Executor runs. Use tool calls to take useful actions, using exact IDs and tiles "
+                    "from the game state and respecting each action's prerequisites."
                 )},
 ]
-allowed = {"list_towns", "dispatch_route"}
-
 prompt_tokens_total = 0
 completion_tokens_total = 0
 cached_tokens_total = 0
 
-for step in range(1000):
-    # Existing pause/state/date logic...
-    mcp_tool("pause")
+mcp_tool("unpause")
 
+for step in range(1000):
+    
     state = mcp_tool("game_state")
     record_completed_quarter(state, quarter_records)
 
@@ -363,7 +419,7 @@ for step in range(1000):
         },
     })
 
-    allowed = {"dispatch_route", "list_towns"}
+    allowed = {tool["function"]["name"] for tool in tools}
     message = response.choices[0].message
 
     if not message.tool_calls:
@@ -371,8 +427,6 @@ for step in range(1000):
             "role": "assistant",
             "content": message.content or "",
         })
-        mcp_tool("unpause")
-        time.sleep(3)
         continue
 
     # Preserve the assistant's tool-call request in the conversation.
@@ -398,10 +452,6 @@ for step in range(1000):
     # else:
     #     raise RuntimeError("Model exceeded the tool-call round limit")
 
-    # Existing unpause/sleep logic...
-
-    mcp_tool("unpause")
-    time.sleep(3)
     
 prompt_cost = (
     (prompt_tokens_total - cached_tokens_total)

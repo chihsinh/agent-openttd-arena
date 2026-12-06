@@ -8,11 +8,13 @@ HTTP server on 127.0.0.1.
 """
 from __future__ import annotations
 
+import ast
 import http.server
 import importlib
 import json
 import os
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -232,14 +234,165 @@ def test_mcp_server_annotates_paid_tools_in_list():
     annotated = m._annotated_tools()
     by_name = {t["name"]: t for t in annotated}
     # paid tool gets a price tag + _payment_token in schema
-    dispatch = by_name["dispatch_route"]
-    assert "x402" in dispatch["description"].lower(), dispatch["description"]
-    assert "_payment_token" in dispatch["inputSchema"]["properties"]
+    action = by_name["build_road_segment"]
+    assert "x402" in action["description"].lower(), action["description"]
+    assert "_payment_token" in action["inputSchema"]["properties"]
     # free tool is untouched
     free = by_name["game_state"]
     assert "x402" not in free["description"].lower()
     assert "_payment_token" not in (free["inputSchema"].get("properties") or {})
     print("PASS: tools/list annotates paid tools with x402 hints")
+
+
+def test_build_road_segment_waits_for_executor_result():
+    os.environ["X402_MODE"] = "disabled"
+    os.environ.pop("X402_ENABLED", None)
+    _reload_gate()
+    import agent.sandbox.mcp_server as m
+    m = importlib.reload(m)
+
+    class _StubClient:
+        request = None
+        action_result = None
+
+        def send_gs(self, payload):
+            self.request = json.loads(payload)
+
+        def drain_gs_events(self):
+            if self.request is None:
+                return []
+            return [
+                {"kind": "action_queued", "id": self.request["id"]},
+                dict(self.action_result, id=self.request["id"]),
+            ]
+
+    client = _StubClient()
+    client.action_result = {
+        "kind": "action_result",
+        "ok": True,
+        "code": 0,
+        "value": -1,
+    }
+    m.get_client = lambda: client  # type: ignore
+    response = m.call_tool("build_road_segment", {"from": 123, "to": 124})
+    result = json.loads(response["content"][0]["text"])
+
+    assert client.request is not None
+    assert client.request["cmd"] == "action"
+    assert client.request["op"] == "build_road_segment"
+    assert client.request["from"] == 123 and client.request["to"] == 124
+    assert result["kind"] == "action_result" and result["ok"] is True
+
+    client.action_result = {
+        "kind": "action_result",
+        "ok": False,
+        "code": 1,
+        "value": -1,
+        "error": "Road construction is not allowed",
+    }
+    response = m.call_tool("build_road_segment", {"from": 124, "to": 125})
+    result = json.loads(response["content"][0]["text"])
+    assert result["ok"] is False
+    assert result["error"] == "Road construction is not allowed"
+    print("PASS: build_road_segment waits for its Executor result")
+
+
+def test_executor_actions_are_listed_and_dispatched():
+    os.environ["X402_MODE"] = "disabled"
+    os.environ.pop("X402_ENABLED", None)
+    gate = _reload_gate()
+    import agent.sandbox.mcp_server as m
+    m = importlib.reload(m)
+
+    action_args = {
+        "build_road_segment": {"from": 123, "to": 124},
+        "build_bus_stop": {"tile": 123, "front": 124},
+        "build_depot": {"tile": 123, "front": 124},
+        "buy_bus": {"depot": 123, "engine": 1},
+        "clone_bus": {"depot": 123, "vehicle": 2},
+        "add_full_load_order": {"vehicle": 2, "station": 3},
+        "start_stop_vehicle": {"vehicle": 2},
+        "send_vehicle_to_depot": {"vehicle": 2},
+        "sell_vehicle": {"vehicle": 2},
+    }
+
+    class _StubClient:
+        request = None
+
+        def send_gs(self, payload):
+            self.request = json.loads(payload)
+
+        def drain_gs_events(self):
+            if self.request is None:
+                return []
+            return [
+                {"kind": "action_queued", "id": self.request["id"]},
+                {
+                    "kind": "action_result",
+                    "id": self.request["id"],
+                    "ok": True,
+                    "code": 0,
+                    "value": -1,
+                },
+            ]
+
+    client = _StubClient()
+    m.get_client = lambda: client  # type: ignore
+    listed_tools = {tool["name"] for tool in m.TOOLS}
+    benchmark_path = Path(__file__).resolve().parents[2] / "benchmark" / "benchmark_runner.py"
+    benchmark_tree = ast.parse(benchmark_path.read_text(encoding="utf-8"))
+    tools_assignment = next(
+        node for node in benchmark_tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "tools"
+                for target in node.targets)
+    )
+    benchmark_tools = ast.literal_eval(tools_assignment.value)
+    benchmark_tools_by_name = {
+        tool["function"]["name"]: tool["function"]["parameters"]
+        for tool in benchmark_tools
+    }
+    assert set(benchmark_tools_by_name) == set(action_args)
+
+    for action_name, arguments in action_args.items():
+        assert action_name in listed_tools
+        assert gate.is_paid_tool(action_name)
+        schema = benchmark_tools_by_name[action_name]
+        assert set(schema["properties"]) == set(arguments)
+        assert set(schema["required"]) == set(arguments)
+        client.request = None
+        response = m.call_tool(action_name, arguments)
+        result = json.loads(response["content"][0]["text"])
+        assert client.request is not None
+        assert client.request["op"] == action_name
+        assert {key: client.request[key] for key in arguments} == arguments
+        assert result["kind"] == "action_result" and result["ok"] is True
+
+    response = m.call_tool("buy_bus", {"depot": True, "engine": 1})
+    result = json.loads(response["content"][0]["text"])
+    assert result["ok"] is False
+    assert "non-negative 32-bit integer" in result["error"]
+    print("PASS: all Executor actions are listed and dispatched")
+
+
+def test_generated_bridge_matches_executor_action_specs():
+    from agent.sandbox.bridge_gs import generate_bridge_with_towns
+    import agent.sandbox.mcp_server as m
+
+    with tempfile.TemporaryDirectory() as output_dir:
+        metadata = generate_bridge_with_towns([], "action-test", Path(output_dir))
+        main_source = (Path(metadata["path"]) / "main.nut").read_text(encoding="utf-8")
+
+    assert "function QueueExecutorAction(obj)" in main_source
+    for action_name, action in m.EXECUTOR_ACTIONS.items():
+        expected_arguments = "[" + ", ".join(
+            f'"{argument}"' for argument in action["arguments"]
+        ) + "]"
+        assert (
+            f'{action_name} = {{ code = "{action["code"]}", '
+            f"arguments = {expected_arguments} }}"
+        ) in main_source
+    print("PASS: generated bridge matches the MCP action protocol")
 
 
 def test_mcp_server_call_tool_blocks_paid_without_token():
@@ -302,6 +455,9 @@ def main() -> int:
         test_price_override_via_env,
         test_chain_currency_config_for_robinhood,
         test_mcp_server_annotates_paid_tools_in_list,
+        test_build_road_segment_waits_for_executor_result,
+        test_executor_actions_are_listed_and_dispatched,
+        test_generated_bridge_matches_executor_action_specs,
         test_mcp_server_call_tool_blocks_paid_without_token,
         test_mcp_server_call_tool_strips_payment_token,
     ]

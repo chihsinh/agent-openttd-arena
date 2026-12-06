@@ -73,6 +73,15 @@ FREE_TOOLS = {
 # USDC here for human-friendly config and convert at the boundary.
 DEFAULT_PRICES_USDC: dict[str, float] = {
     "dispatch_route": 0.05,    # most valuable action — actually changes the world
+    "build_road_segment": 0.05,  # one low-level infrastructure action
+    "build_bus_stop": 0.05,
+    "build_depot": 0.05,
+    "buy_bus": 0.05,
+    "clone_bus": 0.05,
+    "add_full_load_order": 0.05,
+    "start_stop_vehicle": 0.05,
+    "send_vehicle_to_depot": 0.05,
+    "sell_vehicle": 0.05,
     "send_chat":      0.001,   # cheap but non-zero — anti-spam
     "pause":          0.01,    # can grief other players
     "unpause":        0.01,
