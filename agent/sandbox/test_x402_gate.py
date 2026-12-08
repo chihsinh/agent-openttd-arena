@@ -306,6 +306,7 @@ def test_executor_actions_are_listed_and_dispatched():
 
     action_args = {
         "build_road_segment": {"from": 123, "to": 124},
+        "build_road_route": {"from": 123, "to": 456},
         "build_bus_stop": {"tile": 123, "front": 124},
         "build_depot": {"tile": 123, "front": 124},
         "buy_bus": {"depot": 123, "engine": 1},
@@ -314,6 +315,12 @@ def test_executor_actions_are_listed_and_dispatched():
         "start_stop_vehicle": {"vehicle": 2},
         "send_vehicle_to_depot": {"vehicle": 2},
         "sell_vehicle": {"vehicle": 2},
+        "expand_bus_stop": {"tile": 123, "front": 124, "station": 3},
+        "remove_bus_stop": {"tile": 123},
+        "remove_depot": {"tile": 123},
+        "set_loan": {"loan": 100000},
+        "build_road_bridge": {"bridge_type": 1, "from": 123, "to": 127},
+        "build_road_tunnel": {"tile": 123},
     }
 
     class _StubClient:
@@ -338,7 +345,24 @@ def test_executor_actions_are_listed_and_dispatched():
 
     client = _StubClient()
     m.get_client = lambda: client  # type: ignore
+    wait_timeouts = []
+    wait_for_action_result = m._wait_for_action_result
+
+    def _record_timeout(client, action_id, timeout_s=m.ACTION_RESULT_TIMEOUT_S):
+        wait_timeouts.append(timeout_s)
+        return wait_for_action_result(client, action_id, timeout_s)
+
+    m._wait_for_action_result = _record_timeout
     listed_tools = {tool["name"] for tool in m.TOOLS}
+    for observation in (
+        "company_finances",
+        "list_vehicles",
+        "list_passenger_road_vehicles",
+        "station_demand",
+        "inspect_tiles",
+    ):
+        assert observation in listed_tools
+        assert gate.is_free_tool(observation)
     benchmark_path = Path(__file__).resolve().parents[2] / "benchmark" / "benchmark_runner.py"
     benchmark_tree = ast.parse(benchmark_path.read_text(encoding="utf-8"))
     tools_assignment = next(
@@ -352,7 +376,14 @@ def test_executor_actions_are_listed_and_dispatched():
         tool["function"]["name"]: tool["function"]["parameters"]
         for tool in benchmark_tools
     }
-    assert set(benchmark_tools_by_name) == set(action_args)
+    assert set(action_args) <= set(benchmark_tools_by_name)
+    assert {
+        "company_finances",
+        "list_vehicles",
+        "list_passenger_road_vehicles",
+        "station_demand",
+        "inspect_tiles",
+    } <= set(benchmark_tools_by_name)
 
     for action_name, arguments in action_args.items():
         assert action_name in listed_tools
@@ -367,6 +398,8 @@ def test_executor_actions_are_listed_and_dispatched():
         assert client.request["op"] == action_name
         assert {key: client.request[key] for key in arguments} == arguments
         assert result["kind"] == "action_result" and result["ok"] is True
+        if action_name == "build_road_route":
+            assert wait_timeouts[-1] == 120.0
 
     response = m.call_tool("buy_bus", {"depot": True, "engine": 1})
     result = json.loads(response["content"][0]["text"])
@@ -384,15 +417,180 @@ def test_generated_bridge_matches_executor_action_specs():
         main_source = (Path(metadata["path"]) / "main.nut").read_text(encoding="utf-8")
 
     assert "function QueueExecutorAction(obj)" in main_source
+    assert "function InspectVehicles(obj)" in main_source
     for action_name, action in m.EXECUTOR_ACTIONS.items():
         expected_arguments = "[" + ", ".join(
             f'"{argument}"' for argument in action["arguments"]
         ) + "]"
-        assert (
+        expected_wire_arguments = "[" + ", ".join(
+            f'"{action["wire_arguments"][argument]}"'
+            for argument in action["arguments"]
+        ) + "]"
+        action_entry = (
             f'{action_name} = {{ code = "{action["code"]}", '
-            f"arguments = {expected_arguments} }}"
-        ) in main_source
+            f"arguments = {expected_arguments}, "
+            f"wire_arguments = {expected_wire_arguments} }}"
+        )
+        assert main_source.count(action_entry) == 1
+        assert len(
+            f"N:P:{2_147_483_647}:{'x' * max(map(len, action['wire_arguments'].values()))}:"
+            f"{2_147_483_647}"
+        ) <= 31
     print("PASS: generated bridge matches the MCP action protocol")
+
+
+def test_inspect_tiles_is_bounded_and_correlated():
+    os.environ["X402_MODE"] = "disabled"
+    os.environ.pop("X402_ENABLED", None)
+    _reload_gate()
+    import agent.sandbox.mcp_server as m
+    m = importlib.reload(m)
+
+    class _StubClient:
+        request = None
+
+        def send_gs(self, payload):
+            self.request = json.loads(payload)
+
+        def drain_gs_events(self):
+            if self.request is None:
+                return []
+            return [{
+                "kind": "tile_inspection",
+                "id": self.request["id"],
+                "tiles": [{"tile": tile} for tile in self.request["tiles"]],
+            }]
+
+    client = _StubClient()
+    m.get_client = lambda: client  # type: ignore
+    result = json.loads(
+        m.call_tool("inspect_tiles", {"tiles": [10, 11]})["content"][0]["text"]
+    )
+    assert client.request["cmd"] == "inspect_tiles"
+    assert client.request["tiles"] == [10, 11]
+    assert result["kind"] == "tile_inspection"
+    assert [tile["tile"] for tile in result["tiles"]] == [10, 11]
+    for bad_tiles in ([], [True], [1] * 65, "1"):
+        result = json.loads(
+            m.call_tool("inspect_tiles", {"tiles": bad_tiles})["content"][0]["text"]
+        )
+        assert result["ok"] is False
+    print("PASS: tile inspection validates bounds and waits for a correlated response")
+
+
+def test_list_vehicles_returns_bounded_correlated_pages():
+    os.environ["X402_MODE"] = "disabled"
+    os.environ.pop("X402_ENABLED", None)
+    _reload_gate()
+    import agent.sandbox.mcp_server as m
+    m = importlib.reload(m)
+
+    class _StubClient:
+        request = None
+
+        def send_gs(self, payload):
+            self.request = json.loads(payload)
+
+        def drain_gs_events(self):
+            if self.request is None:
+                return []
+            offset = self.request["offset"]
+            total = 30
+            return [{
+                "kind": "vehicle_inspection",
+                "id": self.request["id"],
+                "offset": offset,
+                "total": total,
+                "vehicles": [{"id": n} for n in range(offset, total)],
+            }]
+
+    client = _StubClient()
+    m.get_client = lambda: client  # type: ignore
+    result = json.loads(
+        m.call_tool("list_vehicles", {"offset": 25, "limit": 25})["content"][0]["text"]
+    )
+    assert client.request["cmd"] == "inspect_vehicles"
+    assert result["total"] == 30
+    assert result["next_offset"] == 30
+    assert result["has_more"] is False
+    assert len(result["vehicles"]) == 5
+
+    result = json.loads(
+        m.call_tool("list_vehicles", {"limit": 26})["content"][0]["text"]
+    )
+    assert result["ok"] is False
+    print("PASS: fleet details are paginated and input limits are enforced")
+
+
+def test_added_observation_tools_expose_roadai_inputs():
+    os.environ["X402_MODE"] = "disabled"
+    os.environ.pop("X402_ENABLED", None)
+    _reload_gate()
+    import agent.sandbox.mcp_server as m
+    m = importlib.reload(m)
+
+    class _StubClient:
+        companies = {0: {"money": 50000, "loan": 40000}}
+
+        def get_gs_state(self):
+            return {
+                "map": {"sizeX": 128, "sizeY": 128},
+                "towns_top": [{"id": 9, "name": "Town", "tile": 257}],
+                "companies": [{
+                    "id": 0,
+                    "road_vehicle_limit": 10,
+                    "road_vehicles_used": 3,
+                    "road_vehicles_left": 7,
+                    "loan_limit": 100000,
+                    "loan_interval": 10000,
+                }],
+                "loan_limit": 100000,
+                "loan_interval": 10000,
+                "road_vehicle_limit": 10,
+                "passenger_engines": [{
+                    "id": 5,
+                    "buildable": True,
+                    "price": 12000,
+                    "capacity": 30,
+                    "max_speed_kmh": 80.4,
+                }],
+                "stations": [{
+                    "id": 2,
+                    "name": "Town",
+                    "owner": 0,
+                    "tile": 44,
+                    "passenger_waiting": 25,
+                    "passenger_rating": 160,
+                }],
+            }
+
+    m.get_client = _StubClient  # type: ignore
+    finances = json.loads(
+        m.call_tool("company_finances", {})["content"][0]["text"]
+    )
+    assert finances["companies"][0]["money"] == 50000
+    assert finances["companies"][0]["borrowing_headroom"] == 60000
+    assert finances["companies"][0]["road_vehicles_left"] == 7
+
+    engines = json.loads(
+        m.call_tool("list_passenger_road_vehicles", {})["content"][0]["text"]
+    )
+    assert engines["vehicles"][0]["id"] == 5
+
+    demand = json.loads(m.call_tool("station_demand", {})["content"][0]["text"])
+    assert demand == [{
+        "id": 2,
+        "name": "Town",
+        "owner": 0,
+        "tile": 44,
+        "passenger_waiting": 25,
+        "passenger_rating": 160,
+    }]
+    state = json.loads(m.call_tool("game_state", {})["content"][0]["text"])
+    assert state["map"] == {"sizeX": 128, "sizeY": 128}
+    assert state["towns_top_5"][0]["x"] == 1
+    assert state["towns_top_5"][0]["y"] == 2
+    print("PASS: finance, passenger-engine and station-demand observations are exposed")
 
 
 def test_mcp_server_call_tool_blocks_paid_without_token():
@@ -458,6 +656,9 @@ def main() -> int:
         test_build_road_segment_waits_for_executor_result,
         test_executor_actions_are_listed_and_dispatched,
         test_generated_bridge_matches_executor_action_specs,
+        test_inspect_tiles_is_bounded_and_correlated,
+        test_list_vehicles_returns_bounded_correlated_pages,
+        test_added_observation_tools_expose_roadai_inputs,
         test_mcp_server_call_tool_blocks_paid_without_token,
         test_mcp_server_call_tool_strips_payment_token,
     ]

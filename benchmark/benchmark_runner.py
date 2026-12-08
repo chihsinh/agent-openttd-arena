@@ -24,6 +24,11 @@ def log_event(event):
         log.write(json.dumps(event, default=str) + "\n")
 
 MCP_URL = "http://127.0.0.1:8990/mcp"
+DEFAULT_MCP_TIMEOUT_S = 120
+# The route tool's MCP wait is 600 seconds; leave time for its response.
+MCP_TOOL_TIMEOUTS_S = {
+    "build_road_route": 3610,
+}
 END_YEAR = None
 BENCHMARK_YEARS = int(os.environ.get("BENCHMARK_YEARS", "30"))
 BENCHMARK_START_DATE = os.environ.get("BENCHMARK_START_DATE", "")
@@ -54,7 +59,8 @@ def mcp_tool(name, arguments=None):
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=30) as response:
+        timeout_s = MCP_TOOL_TIMEOUTS_S.get(name, DEFAULT_MCP_TIMEOUT_S)
+        with urllib.request.urlopen(req, timeout=timeout_s) as response:
             result = json.loads(response.read())
     except Exception as exc:
         log_event({
@@ -90,12 +96,82 @@ tools = [
     {
         "type": "function",
         "function": {
+            "name": "list_vehicles",
+            "description": "Get a page of vehicle details including age, recent profits, depot/running status, location and orders. The result includes total fleet size and next offset.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 25},
+                },
+                "additionalProperties": False,
+            },
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "company_finances",
+            "description": "Get company cash, loan, estimated borrowing headroom and interval, plus per-company road-vehicle limit and usage.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_passenger_road_vehicles",
+            "description": "List passenger-capable road engines with buildability, price, default capacity/cargo, speed in km/h and refit information.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "station_demand",
+            "description": "Get passenger waiting counts and passenger cargo ratings for all stations.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_tiles",
+            "description": "Inspect 1-64 tile indices for buildability, roads, water, terrain, height, ownership, stations, depots, bridges, houses, trees and obstacles. Tile index is y * map.sizeX + x.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tiles": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 1,
+                        "maxItems": 64,
+                    },
+                },
+                "required": ["tiles"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "build_road_segment",
             "description": "Build exactly one road segment between adjacent map tiles.",
             "parameters": {"type": "object", "properties": {
                 "from": {"type": "integer", "description": "The starting tile of the road segment"},
                 "to": {"type": "integer", "description": "The ending tile of the road segment"},
             }, "required": ["from", "to"]},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "build_road_route",
+            "description": "Find and build a road route between two map tiles using SuperLib RoadBuilder. Endpoints do not need to be adjacent.",
+            "parameters": {"type": "object", "properties": {
+                "from": {"type": "integer", "description": "Starting tile index"},
+                "to": {"type": "integer", "description": "Destination tile index"},
+            }, "required": ["from", "to"], "additionalProperties": False},
         }
     },
     {
@@ -181,6 +257,70 @@ tools = [
             "parameters": {"type": "object", "properties": {
                 "vehicle": {"type": "integer", "description": "Vehicle ID"},
             }, "required": ["vehicle"]},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "expand_bus_stop",
+            "description": "Add a new bus-stop tile to an existing station.",
+            "parameters": {"type": "object", "properties": {
+                "tile": {"type": "integer", "description": "New bus-stop tile"},
+                "front": {"type": "integer", "description": "Adjacent road tile in front of the stop"},
+                "station": {"type": "integer", "description": "Existing station ID to expand"},
+            }, "required": ["tile", "front", "station"], "additionalProperties": False},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remove_bus_stop",
+            "description": "Remove one bus-stop tile.",
+            "parameters": {"type": "object", "properties": {
+                "tile": {"type": "integer", "description": "Bus-stop tile"},
+            }, "required": ["tile"], "additionalProperties": False},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remove_depot",
+            "description": "Remove a road vehicle depot.",
+            "parameters": {"type": "object", "properties": {
+                "tile": {"type": "integer", "description": "Depot tile"},
+            }, "required": ["tile"], "additionalProperties": False},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_loan",
+            "description": "Set the company loan to a target amount. OpenTTD validates loan limit, interval and available cash; 0 repays the loan.",
+            "parameters": {"type": "object", "properties": {
+                "loan": {"type": "integer", "description": "Target loan amount in game currency"},
+            }, "required": ["loan"], "additionalProperties": False},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "build_road_bridge",
+            "description": "Build a road bridge of a listed bridge type between aligned endpoint tiles.",
+            "parameters": {"type": "object", "properties": {
+                "bridge_type": {"type": "integer", "description": "Bridge type ID from game_state.bridge_types"},
+                "from": {"type": "integer", "description": "First bridge endpoint tile"},
+                "to": {"type": "integer", "description": "Second aligned endpoint tile"},
+            }, "required": ["bridge_type", "from", "to"], "additionalProperties": False},
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "build_road_tunnel",
+            "description": "Build a road tunnel from a valid entrance tile; the game determines the exit.",
+            "parameters": {"type": "object", "properties": {
+                "tile": {"type": "integer", "description": "Tunnel entrance tile"},
+            }, "required": ["tile"], "additionalProperties": False},
         }
     },
 ]
@@ -344,14 +484,23 @@ starting_loan = int(starting_company["loan"])
 quarter_records = {}
 record_completed_quarter(starting_state, quarter_records)
 
+project_root = Path(__file__).resolve().parents[1]
+playing_skill = (
+    project_root / "skills" / "playing_openttd.md"
+).read_text(encoding="utf-8")
+
+base_prompt = (
+    "You are an expert in OpenTTD, a simulation game about building and managing a transportation empire. "
+    f"Your goal is to maximize the value of your company over {BENCHMARK_YEARS} years while minimizing the cost of the model. "
+    "You have access to a set of tools that allow you to interact with the game. "
+    "Use these tools to make decisions and take actions in the game. "
+    f"Here is the skill you should use: {playing_skill}"
+)
+
+MAX_HISTORY_TURNS = 6
+history_turns = []
 messages = [
-    {"role": "system", "content":  (
-                    "You manage one OpenTTD company using the available Executor tools. "
-                    f"Maximize {BENCHMARK_YEARS}-year company value while minimizing model cost."
-                    "Each tool performs one primitive action and waits for its result; keep the game unpaused "
-                    "while the Executor runs. Use tool calls to take useful actions, using exact IDs and tiles "
-                    "from the game state and respecting each action's prerequisites."
-                )},
+    {"role": "system", "content": base_prompt},
 ]
 prompt_tokens_total = 0
 completion_tokens_total = 0
@@ -374,10 +523,15 @@ for step in range(1000):
         "game_date": state.get("date"),
     })
 
-    messages.append({
+    current_turn = [{
         "role": "user",
         "content": json.dumps(state),
-    })
+    }]
+
+    messages = [{"role": "system", "content": base_prompt}]
+    for turn in history_turns[-MAX_HISTORY_TURNS:]:
+        messages.extend(turn)
+    messages.extend(current_turn)
 
     # for _ in range(6):  # Limit tool-call rounds
     response = client.chat.completions.create(
@@ -423,34 +577,41 @@ for step in range(1000):
     message = response.choices[0].message
 
     if not message.tool_calls:
-        messages.append({
+        current_turn.append({
             "role": "assistant",
             "content": message.content or "",
         })
+        history_turns.append(current_turn)
+        history_turns = history_turns[-MAX_HISTORY_TURNS:]
         continue
 
     # Preserve the assistant's tool-call request in the conversation.
-    messages.append(message.model_dump(exclude_none=True))
+    current_turn.append(message.model_dump(exclude_none=True))
 
     for call in message.tool_calls:
         if call.function.name not in allowed:
+            result = {
+                "ok": False,
+                "error": f"Tool not allowed: {call.function.name}",
+            }
             print("Tool call not allowed:", call.function.name)
-            continue
+        else:
+            result = mcp_tool(
+                call.function.name,
+                json.loads(call.function.arguments),
+            )
 
-        result = mcp_tool(
-            call.function.name,
-            json.loads(call.function.arguments),
-        )
-        messages.append({
+        current_turn.append({
             "role": "tool",
             "tool_call_id": call.id,
             "content": json.dumps(result),
         })
-        
+
         print("Tool:", call.function.name)
         print("Result:", json.dumps(result))
-    # else:
-    #     raise RuntimeError("Model exceeded the tool-call round limit")
+
+    history_turns.append(current_turn)
+    history_turns = history_turns[-MAX_HISTORY_TURNS:]
 
     
 prompt_cost = (

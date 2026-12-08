@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 # A minimal but valid-looking Squirrel source the validator should accept.
 GOOD_SOURCE = """\
 class DlfExecutorAI extends AIController {
+    _SuperLib       = import("util.superlib", "SuperLib", 13);
     _PathfinderRoad = import("pathfinder.road", "Road", 3);
     _AyStar         = import("graph.aystar", "AyStar", 4);
     function Start() {

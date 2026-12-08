@@ -7,11 +7,11 @@ Zed, etc.). Dependencies: nothing beyond stdlib + `admin_client.py`.
 Tools:
     list_companies     - all companies + value, cargo, perf, name
     list_towns         - top towns by population
-    list_stations      - all stations (id, name, tile)
-    list_vehicles      - all vehicles with profit_ty / profit_ly
+    list_stations      - stations, including passenger demand and ratings
+    list_vehicles      - fleet status, location, and orders
     game_state         - one-shot snapshot of everything
-    Executor actions   - build roads/stops/depots, buy/clone buses, and
-                         manage vehicle orders and state
+    Executor actions   - build roads/stops/depots/bridges/tunnels, manage
+                         vehicles and loans, and remove/expand infrastructure
     fund_town          - PerformTownAction TOWN_ACTION_FUND_BUILDINGS
     send_chat          - broadcast message in game chat
     pause / unpause    - game control via rcon
@@ -73,9 +73,9 @@ AI_NAME = "Nutz Executor"
 MAX_NUT_BYTES = 200 * 1024  # 200 KB
 
 # Whitelist of allowed `import("...")` first-args. Squirrel `import` can pull
-# arbitrary native libraries — only the two AI libs the executor actually
-# needs are permitted. Pattern: import("name", "Class", version).
-ALLOWED_IMPORTS = {"pathfinder.road", "graph.aystar"}
+# arbitrary native libraries — only the AI libraries the Executor needs are
+# permitted. Pattern: import("name", "Class", version).
+ALLOWED_IMPORTS = {"pathfinder.road", "graph.aystar", "util.superlib"}
 
 # Substrings that must NOT appear in the proposed source. These are hostile
 # patterns: shell-out attempts, file I/O, eval-style indirection. The Squirrel
@@ -237,19 +237,44 @@ def _next_action_id() -> int:
         return _next_action_id_value
 
 
+def _wait_for_gs_response(client: OpenTTDAdminClient,
+                           request_id: int,
+                           kinds: tuple[str, ...],
+                           timeout_s: float = ACTION_RESULT_TIMEOUT_S) -> dict | None:
+    """Wait for a correlated GameScript response."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        for event in client.drain_gs_events():
+            if event.get("id") != request_id:
+                continue
+            if event.get("kind") in kinds:
+                return event
+        time.sleep(0.05)
+    return None
+
+
 def _wait_for_action_result(client: OpenTTDAdminClient,
                             action_id: int,
                             timeout_s: float = ACTION_RESULT_TIMEOUT_S) -> dict | None:
     """Wait for the GameScript to forward this action's Executor result."""
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        for event in client.drain_gs_events():
-            if event.get("id") != action_id:
-                continue
-            if event.get("kind") in ("action_result", "err"):
-                return event
-        time.sleep(0.05)
-    return None
+    return _wait_for_gs_response(
+        client, action_id, ("action_result", "err"), timeout_s
+    )
+
+
+def _companies_with_finances(gs: dict, client: OpenTTDAdminClient) -> list[dict]:
+    companies = []
+    for gs_company in (gs.get("companies") or []):
+        company = dict(gs_company)
+        admin_company = client.companies.get(company["id"])
+        if admin_company is None or "money" not in admin_company or "loan" not in admin_company:
+            raise RuntimeError(
+                f"Admin finance data not ready for company {company['id']}"
+            )
+        company["money"] = admin_company["money"]
+        company["loan"] = admin_company["loan"]
+        companies.append(company)
+    return companies
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +289,20 @@ EXECUTOR_ACTIONS: dict[str, dict[str, Any]] = {
             "from": "Starting tile index",
             "to": "Adjacent destination tile index",
         },
+        "wire_arguments": {"from": "f", "to": "t"},
+    },
+    "build_road_route": {
+        "code": "RT",
+        "description": (
+            "Find and build a road route between two map tiles using "
+            "SuperLib RoadBuilder."
+        ),
+        "arguments": {
+            "from": "Starting tile index",
+            "to": "Destination tile index",
+        },
+        "wire_arguments": {"from": "f", "to": "t"},
+        "timeout_s": 3600.0,
     },
     "build_bus_stop": {
         "code": "BS",
@@ -272,6 +311,7 @@ EXECUTOR_ACTIONS: dict[str, dict[str, Any]] = {
             "tile": "Bus stop tile",
             "front": "Adjacent road tile in front of the stop",
         },
+        "wire_arguments": {"tile": "t", "front": "f"},
     },
     "build_depot": {
         "code": "BD",
@@ -280,6 +320,7 @@ EXECUTOR_ACTIONS: dict[str, dict[str, Any]] = {
             "tile": "Depot tile",
             "front": "Adjacent road tile in front of the depot",
         },
+        "wire_arguments": {"tile": "t", "front": "f"},
     },
     "buy_bus": {
         "code": "BB",
@@ -288,6 +329,7 @@ EXECUTOR_ACTIONS: dict[str, dict[str, Any]] = {
             "depot": "Depot tile",
             "engine": "Buildable bus engine ID",
         },
+        "wire_arguments": {"depot": "d", "engine": "e"},
     },
     "clone_bus": {
         "code": "CL",
@@ -296,6 +338,7 @@ EXECUTOR_ACTIONS: dict[str, dict[str, Any]] = {
             "depot": "Depot tile",
             "vehicle": "Existing vehicle ID to clone",
         },
+        "wire_arguments": {"depot": "d", "vehicle": "v"},
     },
     "add_full_load_order": {
         "code": "OF",
@@ -304,21 +347,78 @@ EXECUTOR_ACTIONS: dict[str, dict[str, Any]] = {
             "vehicle": "Vehicle ID",
             "station": "Station ID",
         },
+        "wire_arguments": {"vehicle": "v", "station": "s"},
     },
     "start_stop_vehicle": {
         "code": "SS",
         "description": "Start or stop a vehicle.",
         "arguments": {"vehicle": "Vehicle ID"},
+        "wire_arguments": {"vehicle": "v"},
     },
     "send_vehicle_to_depot": {
         "code": "SD",
         "description": "Send a vehicle to its depot.",
         "arguments": {"vehicle": "Vehicle ID"},
+        "wire_arguments": {"vehicle": "v"},
     },
     "sell_vehicle": {
         "code": "SV",
         "description": "Sell a vehicle while it is in a depot.",
         "arguments": {"vehicle": "Vehicle ID"},
+        "wire_arguments": {"vehicle": "v"},
+    },
+    "expand_bus_stop": {
+        "code": "ES",
+        "description": "Add a bus-stop tile to an existing station.",
+        "arguments": {
+            "tile": "New bus-stop tile",
+            "front": "Adjacent road tile in front of the stop",
+            "station": "Existing station ID to expand",
+        },
+        "wire_arguments": {"tile": "t", "front": "f", "station": "s"},
+    },
+    "remove_bus_stop": {
+        "code": "RB",
+        "description": "Remove the bus-stop tile at tile.",
+        "arguments": {"tile": "Bus-stop tile"},
+        "wire_arguments": {"tile": "t"},
+    },
+    "remove_depot": {
+        "code": "RD",
+        "description": "Remove the road vehicle depot at tile.",
+        "arguments": {"tile": "Depot tile"},
+        "wire_arguments": {"tile": "t"},
+    },
+    "set_loan": {
+        "code": "LN",
+        "description": (
+            "Set the company loan to this amount. OpenTTD enforces the loan "
+            "limit, loan interval, and available-cash rules; use 0 to repay."
+        ),
+        "arguments": {"loan": "Target loan amount in game currency"},
+        "wire_arguments": {"loan": "l"},
+    },
+    "build_road_bridge": {
+        "code": "BR",
+        "description": (
+            "Build a road bridge of bridge_type between aligned endpoint tiles. "
+            "The type must be available for the requested length."
+        ),
+        "arguments": {
+            "bridge_type": "Bridge type ID from game_state.bridge_types",
+            "from": "First bridge endpoint tile",
+            "to": "Second bridge endpoint tile, aligned with from",
+        },
+        "wire_arguments": {"bridge_type": "b", "from": "f", "to": "t"},
+    },
+    "build_road_tunnel": {
+        "code": "TN",
+        "description": (
+            "Build a road tunnel from this valid entrance tile; the game "
+            "determines the matching exit."
+        ),
+        "arguments": {"tile": "Tunnel entrance tile"},
+        "wire_arguments": {"tile": "t"},
     },
 }
 
@@ -349,14 +449,81 @@ TOOLS = [
     },
     {
         "name": "list_vehicles",
-        "description": "All vehicles with profit_ty (this year), profit_ly "
-                       "(last year), and lifetime age.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": (
+            "Get a page of vehicle details including age, recent profits, "
+            "depot/running status, location, and orders. The result includes "
+            "the total fleet size and next offset."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "offset": {
+                    "type": "integer",
+                    "description": "Zero-based vehicle offset (default 0)",
+                    "minimum": 0,
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Vehicles per page, 1-25 (default 25)",
+                    "minimum": 1,
+                    "maximum": 25,
+                },
+            },
+            "additionalProperties": False,
+        },
     },
     {
         "name": "list_stations",
-        "description": "All stations on the map (id, name, tile).",
+        "description": (
+            "All stations with owner, tile, waiting passengers, and passenger "
+            "cargo rating."
+        ),
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "company_finances",
+        "description": (
+            "Company cash and loan, estimated borrowing headroom, loan interval "
+            "and limit, and each company's road-vehicle limit/usage."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "list_passenger_road_vehicles",
+        "description": (
+            "Passenger-capable road engines with buildability, price, default "
+            "capacity/cargo, speed in km/h, and refit information."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "station_demand",
+        "description": (
+            "Passenger waiting counts and cargo ratings for all stations."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "inspect_tiles",
+        "description": (
+            "Inspect 1-64 map tiles for buildability, roads, water, terrain, "
+            "height, ownership, stations, depots, bridges, houses, trees, and "
+            "other obstacles. Tile indices are y * map.sizeX + x."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tiles": {
+                    "type": "array",
+                    "description": "1-64 valid OpenTTD tile indices to inspect.",
+                    "items": {"type": "integer"},
+                    "minItems": 1,
+                    "maxItems": 64,
+                },
+            },
+            "required": ["tiles"],
+            "additionalProperties": False,
+        },
     },
     {
         "name": "fund_town",
@@ -475,11 +642,12 @@ for action_name, action in EXECUTOR_ACTIONS.items():
         ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": properties,
             "required": list(action["arguments"]),
-            "additionalProperties": False,
         },
     })
+
 
 
 def call_tool(name: str, args: dict) -> dict:
@@ -499,24 +667,36 @@ def call_tool(name: str, args: dict) -> dict:
     c = get_client()
     if name == "game_state":
         gs = c.get_gs_state() or {}
-        companies = []
-        for gs_company in (gs.get("companies") or []):
-            company = dict(gs_company)
-            admin_company = c.companies.get(company["id"])
-
-            if admin_company is None or "money" not in admin_company or "loan" not in admin_company:
-                raise RuntimeError(f"Admin finance data not ready for company {company['id']}")
-
-            company["money"] = admin_company["money"]
-            company["loan"] = admin_company["loan"]
-            companies.append(company)
+        companies = _companies_with_finances(gs, c)
+        map_info = gs.get("map") or {}
+        map_width = int(map_info.get("sizeX") or 0)
+        towns = (gs.get("towns_top") or [])[:5]
+        if map_width > 0:
+            towns = [
+                {
+                    **town,
+                    "x": int(town["tile"]) % map_width,
+                    "y": int(town["tile"]) // map_width,
+                }
+                for town in towns
+                if "tile" in town
+            ]
         return _text({
             "date": f"{gs.get('year')}.{gs.get('month'):02d}" if gs.get("year") else None,
+            "map": map_info,
             "companies": companies,
             "vehicles": gs.get("vehicles") or [],
+            "vehicle_count": gs.get("vehicle_count"),
             "stations": gs.get("stations") or [],
-            "towns_top_5": (gs.get("towns_top") or [])[:5],
+            "towns_top_5": towns,
             "industries_count": gs.get("industries_count"),
+            "passenger_cargo": gs.get("passenger_cargo"),
+            "passenger_road_vehicles": gs.get("passenger_engines") or [],
+            "road_vehicle_limit": gs.get("road_vehicle_limit"),
+            "road_vehicles_used_total": gs.get("road_vehicles_used_total"),
+            "loan_limit": gs.get("loan_limit"),
+            "loan_interval": gs.get("loan_interval"),
+            "bridge_types": gs.get("bridge_types") or [],
         })
     if name == "list_companies":
         gs = c.get_gs_state() or {}
@@ -546,11 +726,126 @@ def call_tool(name: str, args: dict) -> dict:
             "towns": towns,
         })
     if name == "list_vehicles":
-        gs = c.get_gs_state() or {}
-        return _text(gs.get("vehicles") or [])
+        if args.keys() - {"offset", "limit"}:
+            return _text({
+                "ok": False,
+                "error": "list_vehicles accepts only offset and limit",
+            })
+        offset = args.get("offset", 0)
+        limit = args.get("limit", 25)
+        if (not isinstance(offset, int) or isinstance(offset, bool) or
+                offset < 0 or offset > 2_147_483_647 or
+                not isinstance(limit, int) or isinstance(limit, bool) or
+                not 1 <= limit <= 25):
+            return _text({
+                "ok": False,
+                "error": "offset must be non-negative and limit must be 1-25",
+            })
+        with _action_dispatch_lock:
+            request_id = _next_action_id()
+            c.drain_gs_events()
+            c.send_gs(json.dumps({
+                "cmd": "inspect_vehicles",
+                "id": request_id,
+                "offset": offset,
+                "limit": limit,
+            }))
+            result = _wait_for_gs_response(
+                c, request_id, ("vehicle_inspection", "err")
+            )
+        if result is None:
+            return _text({
+                "ok": False,
+                "id": request_id,
+                "error": f"timed out waiting {ACTION_RESULT_TIMEOUT_S:g}s for vehicle page",
+            })
+        if result.get("kind") == "vehicle_inspection":
+            result["next_offset"] = offset + len(result.get("vehicles") or [])
+            result["has_more"] = result["next_offset"] < result["total"]
+        else:
+            result["ok"] = False
+        return _text(result)
     if name == "list_stations":
         gs = c.get_gs_state() or {}
         return _text(gs.get("stations") or [])
+    if name == "company_finances":
+        gs = c.get_gs_state() or {}
+        loan_limit = gs.get("loan_limit")
+        companies = _companies_with_finances(gs, c)
+        for company in companies:
+            loan = int(company["loan"])
+            company_loan_limit = company.get("loan_limit", loan_limit)
+            company["borrowing_headroom"] = (
+                max(0, int(company_loan_limit) - loan)
+                if company_loan_limit is not None else None
+            )
+            company.setdefault("road_vehicle_limit", gs.get("road_vehicle_limit"))
+            if company.get("road_vehicles_left") is None:
+                used = company.get("road_vehicles_used")
+                limit = company.get("road_vehicle_limit")
+                company["road_vehicles_left"] = (
+                    int(limit) - int(used)
+                    if used is not None and limit is not None else None
+                )
+        return _text({
+            "companies": companies,
+            "loan_limit": loan_limit,
+            "loan_interval": gs.get("loan_interval"),
+            "road_vehicle_limit": gs.get("road_vehicle_limit"),
+        })
+    if name == "list_passenger_road_vehicles":
+        gs = c.get_gs_state() or {}
+        return _text({
+            "vehicles": gs.get("passenger_engines") or [],
+            "road_vehicle_limit": gs.get("road_vehicle_limit"),
+            "road_vehicles_used_total": gs.get("road_vehicles_used_total"),
+        })
+    if name == "station_demand":
+        gs = c.get_gs_state() or {}
+        return _text([
+            {
+                key: station.get(key)
+                for key in (
+                    "id", "name", "owner", "tile",
+                    "passenger_waiting", "passenger_rating",
+                )
+            }
+            for station in (gs.get("stations") or [])
+        ])
+    if name == "inspect_tiles":
+        if set(args) != {"tiles"}:
+            return _text({
+                "ok": False,
+                "error": "inspect_tiles requires only a tiles array",
+            })
+        tiles = args["tiles"]
+        if (not isinstance(tiles, list) or not 1 <= len(tiles) <= 64 or
+                any(not isinstance(tile, int) or isinstance(tile, bool) or
+                    tile < 0 or tile > 2_147_483_647 for tile in tiles)):
+            return _text({
+                "ok": False,
+                "error": "tiles must contain 1-64 non-negative 32-bit integers",
+            })
+        with _action_dispatch_lock:
+            request_id = _next_action_id()
+            c.drain_gs_events()
+            c.send_gs(json.dumps({
+                "cmd": "inspect_tiles",
+                "id": request_id,
+                "tiles": tiles,
+            }))
+            result = _wait_for_gs_response(
+                c, request_id, ("tile_inspection", "err")
+            )
+        if result is None:
+            return _text({
+                "ok": False,
+                "id": request_id,
+                "error": f"timed out waiting {ACTION_RESULT_TIMEOUT_S:g}s for tile inspection",
+            })
+        if result.get("kind") == "err":
+            result["ok"] = False
+        return _text(result)
     if name in EXECUTOR_ACTIONS:
         action = EXECUTOR_ACTIONS[name]
         required_args = set(action["arguments"])
@@ -589,12 +884,13 @@ def call_tool(name: str, args: dict) -> dict:
                 **action_args,
             }
             c.send_gs(json.dumps(request))
-            result = _wait_for_action_result(c, action_id)
+            timeout_s = action.get("timeout_s", ACTION_RESULT_TIMEOUT_S)
+            result = _wait_for_action_result(c, action_id, timeout_s)
         if result is None:
             return _text({
                 "ok": False,
                 "id": action_id,
-                "error": f"timed out waiting {ACTION_RESULT_TIMEOUT_S:g}s for Executor result",
+                "error": f"timed out waiting {timeout_s:g}s for Executor result",
             })
         return _text(result)
     if name == "fund_town":

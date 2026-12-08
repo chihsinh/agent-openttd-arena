@@ -109,24 +109,23 @@ capturing replies is flaky when the process is detached. For interactive
 control, run the server in a terminal you can see, or use the admin port
 (`admin_client.py`) which is the intended programmatic interface.
 
-### 9. The AI crashes on compile: missing `pathfinder.road` library
-The single biggest reason "agents don't build": the Nutz Executor imports the
-standard `pathfinder.road` library (`import("pathfinder.road", "Road", 3)`),
-which OpenTTD normally downloads from its content service. A headless server
-can't, so the AI dies instantly:
+### 9. The AI crashes on compile: missing AI library
+The Nutz Executor imports SuperLib 13 for `RoadBuilder`; it depends on
+Pathfinder.Road 3. A headless server can't download libraries from BaNaNaS,
+so the AI dies instantly if either is missing:
 ```
-dbg: [script:0] Your script made an error: couldn't find library 'pathfinder.road' with version 3
+dbg: [script:0] Your script made an error: couldn't find library 'util.superlib' with version 13
 dbg: [squirrel] Failed to compile '.../nutz_executor/main.nut'
 dbg: [script:0] The script died unexpectedly.
 ```
 The company still spawns (so it *looks* fine over the admin port) but the AI
 never runs a line. Its company name stays `Unnamed` instead of becoming
-`Nutz Executor`. **Fix:** the libraries (Pathfinder.Road v3, Graph.AyStar,
-Queue.BinaryHeap) are vendored in [`ottd_user/ai/library/`](ottd_user/ai/library/)
-and `setup_arena.sh` copies them into `content_download/ai/library/`. OpenTTD
-only scans libraries at **startup**, so if you add them to a running server,
-restart it. Verify: the executor company's name reads `Nutz Executor`, not
-`Unnamed`.
+`Nutz Executor`. **Fix:** the SuperLib 13 archive, Pathfinder.Road v3,
+Graph.AyStar v4, and Queue.BinaryHeap v1 are vendored in
+[`ottd_user/ai/library/`](ottd_user/ai/library/); `setup_arena.sh` copies
+them into `content_download/ai/library/`. OpenTTD only scans libraries at
+**startup**, so if you add them to a running server, restart it. Verify: the
+Executor company name reads `Nutz Executor`, not `Unnamed`.
 
 ### 10. Blueprint acks were silently dropped by the admin client
 `admin_client._gs_push` used to keep only `kind == "event"` messages, so the

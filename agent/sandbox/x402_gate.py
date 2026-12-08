@@ -67,6 +67,10 @@ FREE_TOOLS = {
     "list_towns",
     "list_vehicles",
     "list_stations",
+    "company_finances",
+    "list_passenger_road_vehicles",
+    "station_demand",
+    "inspect_tiles",
 }
 
 # Price in USDC. mcent (1/1000¢) is the create-mcpay native unit; we expose
@@ -74,6 +78,7 @@ FREE_TOOLS = {
 DEFAULT_PRICES_USDC: dict[str, float] = {
     "dispatch_route": 0.05,    # most valuable action — actually changes the world
     "build_road_segment": 0.05,  # one low-level infrastructure action
+    "build_road_route": 0.05,
     "build_bus_stop": 0.05,
     "build_depot": 0.05,
     "buy_bus": 0.05,
@@ -82,6 +87,12 @@ DEFAULT_PRICES_USDC: dict[str, float] = {
     "start_stop_vehicle": 0.05,
     "send_vehicle_to_depot": 0.05,
     "sell_vehicle": 0.05,
+    "expand_bus_stop": 0.05,
+    "remove_bus_stop": 0.05,
+    "remove_depot": 0.05,
+    "set_loan": 0.05,
+    "build_road_bridge": 0.05,
+    "build_road_tunnel": 0.05,
     "send_chat":      0.001,   # cheap but non-zero — anti-spam
     "pause":          0.01,    # can grief other players
     "unpause":        0.01,

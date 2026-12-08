@@ -24,6 +24,22 @@ ADMIN_PORT="${ADMIN_PORT:-3977}"
 GAME_PORT="${GAME_PORT:-3979}"
 SERVER_NAME="${SERVER_NAME:-arena}"
 GS_NAME="${GS_NAME:-Nutz Bridge: arena}"
+GS_PREFIX="Nutz Bridge: "
+
+case "$GS_NAME" in
+  "$GS_PREFIX"*)
+    GS_SCENARIO="${GS_NAME#"$GS_PREFIX"}"
+    ;;
+  *)
+    echo "GS_NAME must have the form 'Nutz Bridge: <handle>'" >&2
+    exit 1
+    ;;
+esac
+
+if [ -z "$GS_SCENARIO" ]; then
+  echo "GS_NAME must include a scenario handle" >&2
+  exit 1
+fi
 # Public multiplayer: PUBLIC=1 registers with OpenTTD's Game Coordinator, which
 # NAT-punches so remote human clients can join by invite code (no port-forward).
 # PUBLIC=2 = invite-only. Agents do NOT use this — they connect over HTTP MCP
@@ -70,26 +86,51 @@ fi
 mkdir -p "$OTTD_DIR/ai" "$OTTD_DIR/game"
 cp -R "$REPO_DIR/ottd_user/ai/nutz_executor" "$OTTD_DIR/ai/"
 say "Nutz Executor AI installed."
-# The AI imports pathfinder.road v3 (+ its deps). A headless server can't
-# fetch them from the content service, so the executor would crash-on-compile
-# ("couldn't find library 'pathfinder.road'"). Install the vendored tars where
-# OpenTTD scans them.
+AI_LIBRARY_DIR="$OTTD_DIR/content_download/ai/library"
+mkdir -p "$AI_LIBRARY_DIR"
+# A headless server can't fetch AI libraries from BaNaNaS. Install the
+# vendored dependencies and require SuperLib 13 + Pathfinder.Road 3, which
+# RoadBuilder uses for high-level route construction.
 if ls "$REPO_DIR"/ottd_user/ai/library/*.tar >/dev/null 2>&1; then
-  mkdir -p "$OTTD_DIR/content_download/ai/library"
-  cp "$REPO_DIR"/ottd_user/ai/library/*.tar "$OTTD_DIR/content_download/ai/library/"
-  say "AI libraries installed (pathfinder.road + deps)."
+  cp "$REPO_DIR"/ottd_user/ai/library/*.tar "$AI_LIBRARY_DIR/"
 else
-  warn "no vendored AI libraries — executor may fail to compile. See TROUBLESHOOTING.md #9"
+  echo "No vendored AI libraries found under ottd_user/ai/library." >&2
+  exit 1
 fi
-# Generate the bridge GS (bare — no towns; use build_scenario.py for a
-# real-world map + towns).
-python3 - "$OTTD_DIR/game" "$REPO_DIR" <<'PY'
+
+for library in "5350524c-SuperLib-13.tar" "5046524f-Pathfinder.Road-3.tar"; do
+  if [ ! -f "$AI_LIBRARY_DIR/$library" ]; then
+    echo "Missing required AI library: $AI_LIBRARY_DIR/$library" >&2
+    echo "Ensure SuperLib 13 and Pathfinder.Road 3 are in $AI_LIBRARY_DIR, then rerun setup_arena.sh." >&2
+    exit 1
+  fi
+done
+say "AI libraries installed (SuperLib 13 + Pathfinder.Road 3 and dependencies)."
+
+# Generate the bridge GS. For a heightmap scenario, include its matching towns.
+TOWNS_JSON=""
+if [ -n "${HEIGHTMAP:-}" ]; then
+  TOWNS_JSON="$OTTD_DIR/scenario/heightmap/${GS_SCENARIO}_towns.json"
+  if [ ! -f "$TOWNS_JSON" ]; then
+    echo "Town data not found: $TOWNS_JSON" >&2
+    echo "Build the scenario first with agent.sandbox.build_scenario." >&2
+    exit 1
+  fi
+fi
+
+python3 - "$OTTD_DIR/game" "$REPO_DIR" "$GS_SCENARIO" "$TOWNS_JSON" <<'PY'
+import json
 import sys
 from pathlib import Path
-out_dir, repo = sys.argv[1], sys.argv[2]
+
+out_dir, repo, scenario, towns_json = sys.argv[1:5]
 sys.path.insert(0, str(Path(repo) / "agent" / "sandbox"))
 import bridge_gs
-meta = bridge_gs.generate_bridge_with_towns([], "arena", out_dir=Path(out_dir))
+
+towns = json.loads(Path(towns_json).read_text()) if towns_json else []
+meta = bridge_gs.generate_bridge_with_towns(
+    towns, scenario, out_dir=Path(out_dir)
+)
 print("bridge GS:", meta["path"])
 PY
 
@@ -162,8 +203,11 @@ FIFO=/tmp/ottd_cmd; LOG=/tmp/ottd_stdout.log
 rm -f "$FIFO"; mkfifo "$FIFO"; ( tail -f /dev/null > "$FIFO" 2>/dev/null </dev/null & )
 GARG=(-g); [ -n "${HEIGHTMAP:-}" ] && GARG=(-g "$HEIGHTMAP")
 say "Starting dedicated server…"
-( "$OTTD_BIN" -D "${GARG[@]}" -c "$CFG" > "$LOG" 2>&1 < "$FIFO" & )
+( "$OTTD_BIN" -D -d script=2 "${GARG[@]}" -c "$CFG" > "$LOG" 2>&1 < "$FIFO" & )
 sleep 8
+
+echo 'cmgamespeed 250' > "$FIFO"
+echo 'debug_level script=5' > "$FIFO"
 
 # Start the AI via the admin port. The [ai_players] slot alone doesn't spawn
 # an AI on a dedicated -g game, so kick it explicitly (rcon, reliable).
