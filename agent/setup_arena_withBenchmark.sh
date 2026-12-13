@@ -308,7 +308,7 @@ fi
 
 if [ "${START_FINANCE_POLL:-1}" = "1" ]; then
   say "Starting finance polling script (interval: ${FINANCE_INTERVAL} month(s))..."
-  python3 "$FINANCE_SCRIPT" \
+  python3 -u "$FINANCE_SCRIPT" \
     --output "$FINANCE_OUTPUT" \
     --interval "$FINANCE_INTERVAL" \
     --admin-port "$ADMIN_PORT" \
