@@ -198,8 +198,11 @@ class NutzExecutorAI extends AIController {
                 return {ok = true, vehicle = cloned_vehicle};
 
             case "add_full_load_order":
+                if (!AIStation.IsValidStation(a["station"])) {
+                    return {ok = false, error = "invalid station ID"};
+                }
                 ok = AIOrder.AppendOrder(
-                    a["vehicle"], a["station"], AIOrder.OF_FULL_LOAD
+                    a["vehicle"], AIStation.GetLocation(a["station"]), AIOrder.OF_FULL_LOAD
                 );
                 break;
 
