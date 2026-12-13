@@ -243,7 +243,7 @@ tools = [
         "type": "function",
         "function": {
             "name": "add_full_load_order",
-            "description": "Append a full-load order for station to vehicle.",
+            "description": "Append (do not replace) a full-load order for this station to the vehicle. To create a basic passenger route, call this for at least two distinct, road-connected stations so the vehicle can cycle between them. This only adds an order; start the vehicle separately.",
             "parameters": {"type": "object", "properties": {
                 "vehicle": {"type": "integer", "description": "Vehicle ID"},
                 "station": {"type": "integer", "description": "Station ID"},
