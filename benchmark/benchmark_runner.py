@@ -397,7 +397,7 @@ base_prompt = (
     f"The current model cost for prompt tokens is {os.environ['AZURE_OPENAI_PROMPT_USD_PER_M']} per million prompt tokens, "
     f"for completion tokens is {os.environ['AZURE_OPENAI_COMPLETION_USD_PER_M']} per million completion tokens, "
     f"and for cached tokens is {os.environ['AZURE_OPENAI_CACHED_USD_PER_M']} per million cached tokens. "
-    "The accumulated cost of the model will be multiplied by 1000 and added to the game expenses."
+    "The accumulated cost of the model will be multiplied by 100 and added to the game expenses."
     "Also, there is a limit of 128 tool calls per message."
 )
 starting_state = mcp_tool("game_state")
