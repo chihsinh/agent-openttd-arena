@@ -23,6 +23,7 @@ ADMIN_PW="${ADMIN_PW:-nutzarena}"
 ADMIN_PORT="${ADMIN_PORT:-3977}"
 GAME_PORT="${GAME_PORT:-3979}"
 SERVER_NAME="${SERVER_NAME:-arena}"
+AI_NAME="${AI_NAME:-Nutz Executor}"
 GS_NAME="${GS_NAME:-Nutz Bridge: arena}"
 GS_PREFIX="Nutz Bridge: "
 
@@ -142,12 +143,13 @@ CFG="$OTTD_DIR/openttd.cfg"
 say "Writing config with admin port + AI + GameScript…"
 python3 - "$CFG" "$ADMIN_PW" "$ADMIN_PORT" "$SERVER_NAME" \
   "$PUBLIC" "$MAX_COMPANIES" "$MAX_CLIENTS" "$SERVER_PASSWORD" \
-  "$GS_NAME" <<'PY'
+  "$GS_NAME" "$AI_NAME" <<'PY'
 import sys, re, os
 
 cfg, pw, port, name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 public, max_co, max_cl, srv_pw = sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8]
 gs_name = sys.argv[9]
+ai_name = sys.argv[10]
 s = open(cfg).read() if os.path.exists(cfg) else ""
 
 def set_kv(s, section, key, val):
@@ -186,7 +188,7 @@ def set_section(s, name, body):
     block = f"[{name}]\n{body}\n"
     return pat.sub(block, s, count=1) if ("[" + name + "]") in s else s.rstrip() + f"\n\n{block}"
 
-s = set_section(s, "ai_players", '"Nutz Executor" = \nnone = \nnone = \nnone = ')
+s = set_section(s, "ai_players", f'"{ai_name}" = \nnone = \nnone = \nnone = ')
 s = set_section(s, "game_scripts", f'"{gs_name}" = ')
 
 open(cfg, "w").write(s)
@@ -194,9 +196,9 @@ print("config written:", cfg)
 PY
 
 # 5. Launch dedicated server ----------------------------------------------
-# Stop any dedicated server we started earlier so ports don't conflict.
-pkill -f "OpenTTD.app.*openttd.*-D" 2>/dev/null && { warn "stopped a running dedicated server"; sleep 2; } || true
+mkdir -p "$OTTD_DIR/logs"
 FIFO=/tmp/ottd_cmd; LOG=/tmp/ottd_stdout.log
+DASH_LOG="$OTTD_DIR/logs/dashboard.log"
 # Keep the FIFO open for console input. Redirect the keeper's streams to
 # /dev/null so it never holds this script's stdout/stderr open (else a caller
 # that pipes our output hangs waiting for EOF).
@@ -211,14 +213,14 @@ echo 'debug_level script=5' > "$FIFO"
 
 # Start the AI via the admin port. The [ai_players] slot alone doesn't spawn
 # an AI on a dedicated -g game, so kick it explicitly (rcon, reliable).
-say "Starting the Nutz Executor AI…"
-python3 - "$ADMIN_PORT" "$ADMIN_PW" "$REPO_DIR/agent" <<'PY' || warn "could not auto-start AI — run: (admin) start_ai \"Nutz Executor\""
+say "Starting the $AI_NAME AI…"
+python3 - "$ADMIN_PORT" "$ADMIN_PW" "$REPO_DIR/agent" "$AI_NAME" <<'PY' || warn "could not auto-start AI — run: (admin) start_ai \"$AI_NAME\""
 import sys, time
 sys.path.insert(0, sys.argv[3])
 from admin_client import OpenTTDAdminClient as C
-port, pw = int(sys.argv[1]), sys.argv[2]
+port, pw, ai_name = int(sys.argv[1]), sys.argv[2], sys.argv[4]
 c = C(password=pw, port=port); c.connect()
-c.rcon('start_ai "Nutz Executor"')
+c.rcon(f'start_ai "{ai_name}"')
 time.sleep(4); c._poll(2); time.sleep(2)
 comps = getattr(c, "companies", {})
 print("  AI company:", comps if comps else "(none yet — it may take a game-month)")
@@ -228,10 +230,9 @@ PY
 # 6. Web dashboard — view the game in any browser (no native client) --------
 DASH_PORT="${DASH_PORT:-8080}"
 if [ "${START_DASHBOARD:-1}" = "1" ]; then
-  pkill -f "sandbox.dashboard" 2>/dev/null || true
   say "Starting web dashboard…"
   ( cd "$REPO_DIR" && ADMIN_PW="$ADMIN_PW" python3 -m agent.sandbox.dashboard \
-      --admin-port "$ADMIN_PORT" --port "$DASH_PORT" > /tmp/arena_dashboard.log 2>&1 & )
+      --admin-port "$ADMIN_PORT" --port "$DASH_PORT" > "$DASH_LOG" 2>&1 & )
   sleep 2
 fi
 
@@ -254,7 +255,7 @@ $(say "Arena server is up.")
   game port   : 127.0.0.1:$GAME_PORT   (join here to watch/play natively)
   admin port  : 127.0.0.1:$ADMIN_PORT  (password: $ADMIN_PW — the MCP layer uses this)
   console     : echo "<cmd>" > $FIFO    (e.g.  echo "companies" > $FIFO)
-  logs        : tail -f $LOG   /tmp/arena_dashboard.log
+  logs        : tail -f $LOG   $DASH_LOG
 
 Next:
   • Watch it:     open http://localhost:$DASH_PORT   (browser + Kitesurf; JSON at /state.json)

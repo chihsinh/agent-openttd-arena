@@ -18,20 +18,31 @@ LOG_DIR = Path("benchmark/results") / RUN_ID
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOG_DIR / "tool_calls.jsonl"
 
+# Model cost tracking — write to file for poll_finances_benchmark.py to read
+MODEL_COST_FILE = Path(os.environ.get("MODEL_COST_FILE", LOG_DIR / "model_costs.json"))
+
 def log_event(event):
     event["timestamp"] = datetime.now(timezone.utc).isoformat()
     with LOG_FILE.open("a", encoding="utf-8") as log:
         log.write(json.dumps(event, default=str) + "\n")
 
+def write_model_costs(prompt_tokens, completion_tokens, cached_tokens, usd):
+    """Write cumulative model costs to file for poll_finances_benchmark.py to read."""
+    cost_data = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "cached_tokens": cached_tokens,
+        "usd": usd,
+    }
+    MODEL_COST_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with MODEL_COST_FILE.open("w") as f:
+        json.dump(cost_data, f)
+
 MCP_URL = "http://127.0.0.1:8990/mcp"
 DEFAULT_MCP_TIMEOUT_S = 120
-# The route tool's MCP wait is 600 seconds; leave time for its response.
 MCP_TOOL_TIMEOUTS_S = {
     "build_road_route": 3610,
 }
-END_YEAR = None
-BENCHMARK_YEARS = int(os.environ.get("BENCHMARK_YEARS", "30"))
-BENCHMARK_START_DATE = os.environ.get("BENCHMARK_START_DATE", "")
 
 def mcp_tool(name, arguments=None):
     arguments = arguments or {}
@@ -82,6 +93,16 @@ def mcp_tool(name, arguments=None):
 
     content = result["result"]["content"][0]["text"]
     tool_result = json.loads(content)
+    
+    if isinstance(tool_result, dict):
+        error = tool_result.get("error")
+        if not isinstance(error, str):
+            error = tool_result.get("reason")
+
+        if isinstance(error, str) and error in errorMessages:
+            hint = errorRecoveryHints.get(error)
+            if hint is not None:
+                tool_result = {**tool_result, "recovery_hint": hint}
 
     log_event({
         "step": "tool_response",
@@ -325,164 +346,41 @@ tools = [
     },
 ]
 
+errorMessages = [
+    "ERR_AREA_NOT_CLEAR",
+    "ERR_ALREADY_BUILT",
+    "ERR_FLAT_LAND_REQUIRED",
+    "missing action id or op",
+    "road endpoints must be adjacent valid tiles",
+    "invalid stop tile",
+    "invalid depot tile",
+    "invalid bridge type or endpoint",
+    "invalid tunnel entrance tile",
+    "engine is not buildable",
+    "unsupported action",
+    "all tile indices must be valid map tiles"
+]
+
+errorRecoveryHints = {
+    "ERR_AREA_NOT_CLEAR": "At least one tile in the construction footprint is occupied or otherwise blocked. Call `inspect_tiles` on the affected tiles and nearby alternatives. Route around houses, stations, depots, water, or other obstacles; do not retry the same segment.",
+    "ERR_ALREADY_BUILT": "Inspect the tiles to confirm a road is already there.",
+    "ERR_FLAT_LAND_REQUIRED": "The chosen construction site is too sloped or uneven. Inspect nearby tiles and choose a flatter site.",
+    "missing action id or op": "The internal action message is malformed. This is not a map problem; don't retry with different tiles. Report it.",
+    "road endpoints must be adjacent valid tiles": "One or both tile IDs are invalid, or the tiles aren't exactly one Manhattan step apart. Check the map dimensions and tile coordinates.",
+    "invalid stop tile": "A stop/front tile is invalid, or the tile supplied to remove a stop is invalid. Check the tile IDs with `inspect_tiles`.",
+    "invalid depot tile": "The tile supplied to remove a depot is invalid. Check the tile ID and verify that a depot is there.",
+    "invalid bridge type or endpoint": "A bridge endpoint or bridge type ID is invalid. Check `game_state.bridge_types` and inspect the endpoint tiles.",
+    "invalid tunnel entrance tile": "The entrance tile ID is invalid. Check the map dimensions and inspect that tile.",
+    "engine is not buildable": "The selected engine cannot currently be built. Choose an engine marked `buildable: true` by `list_passenger_road_vehicles`.",
+    "unsupported action": "The requested operation isn't implemented by this Executor. Use a supported tool instead; don't retry the same operation.",
+    "all tile indices must be valid map tiles": "One or more tile indices are outside the valid map range. Check the map dimensions and ensure all tile IDs are within bounds."
+}
+
 client = OpenAI(
     api_key=os.environ["AZURE_OPENAI_API_KEY"],
     base_url=os.environ["AZURE_OPENAI_ENDPOINT"],
 )
 deployment = os.environ["AZURE_OPENAI_DEPLOYMENT"]
-
-def get_year(state):
-    date = state.get("date")
-    if not date:
-        raise RuntimeError(f"Game state has no date: {state}")
-    return int(date.split(".", 1)[0])
-
-def parse_game_date(date):
-    if not date:
-        raise RuntimeError("Game state has no date")
-    year, month = map(int, date.split(".", 1))
-    return year, month
-
-def wait_for_start_date(target_date, poll_interval_s=1, timeout_s=3600):
-    target_year, target_month = parse_game_date(target_date)
-
-    if target_month not in (1, 4, 7, 10):
-        raise ValueError(
-            "BENCHMARK_START_DATE must be a quarter boundary: "
-            "YYYY.01, YYYY.04, YYYY.07, or YYYY.10"
-        )
-
-    target_index = target_year * 12 + target_month
-    state = mcp_tool("game_state")
-    current_year, current_month = parse_game_date(state["date"])
-    current_index = current_year * 12 + current_month
-
-    if current_index > target_index:
-        raise RuntimeError(
-            f"Target start date {target_date} has passed; "
-            f"current game date is {state['date']}"
-        )
-
-    if current_index == target_index:
-        if state["date"] != target_date:
-            raise RuntimeError(
-                f"Expected {target_date} when synchronizing, got {state['date']}"
-            )
-        return state
-
-    mcp_tool("unpause")
-    deadline = time.monotonic() + timeout_s
-
-    while time.monotonic() < deadline:
-        time.sleep(poll_interval_s)
-        state = mcp_tool("game_state")
-        current_year, current_month = parse_game_date(state["date"])
-        current_index = current_year * 12 + current_month
-
-        if current_index > target_index:
-            mcp_tool("pause")
-            raise RuntimeError(
-                f"Game skipped target start date {target_date}; "
-                f"current game date is {state['date']}"
-            )
-
-        if current_index == target_index:
-            if state["date"] != target_date:
-                raise RuntimeError(
-                    f"Expected {target_date} when synchronizing, got {state['date']}"
-                )
-            return state
-
-    mcp_tool("pause")
-    raise TimeoutError(
-        f"Timed out waiting for game date {target_date}; "
-        f"last observed date was {state['date']}"
-    )
-
-def quarter_key(date):
-    year, month = parse_game_date(date)
-    return year, (month - 1) // 3 + 1
-
-
-def previous_quarter_key(date):
-    year, quarter = quarter_key(date)
-    if quarter == 1:
-        return year - 1, 4
-    return year, quarter - 1
-
-
-def elapsed_months(start_date, end_date):
-    start_year, start_month = parse_game_date(start_date)
-    end_year, end_month = parse_game_date(end_date)
-    return (end_year - start_year) * 12 + end_month - start_month
-
-
-def get_benchmark_company(state):
-    company = next(
-        (c for c in state["companies"]
-         if c.get("id") == BENCHMARK_COMPANY_ID),
-        None,
-    )
-    if company is None:
-        raise RuntimeError(
-            f"Benchmark company {BENCHMARK_COMPANY_ID} missing from game state"
-        )
-    return company
-
-
-def record_completed_quarter(state, records):
-    company = get_benchmark_company(state)
-    for field in ("income", "expense"):
-        if field not in company:
-            raise RuntimeError(f"Company state is missing {field!r}")
-
-    # The GameScript requests economy quarter 1: the previous completed quarter.
-    records[previous_quarter_key(state["date"])] = {
-        "income": int(company["income"]),
-        "expense": int(company["expense"]),
-    }
-
-
-def benchmark_quarters(start_date, end_date):
-    start_year, start_month = parse_game_date(start_date)
-    end_year, end_month = parse_game_date(end_date)
-
-    if start_month not in (1, 4, 7, 10) or end_month not in (1, 4, 7, 10):
-        raise RuntimeError(
-            "Quarterly profit requires benchmark start/end dates "
-            "on quarter boundaries"
-        )
-
-    current = quarter_key(start_date)
-    end = quarter_key(end_date)
-    quarters = []
-
-    while current < end:
-        quarters.append(current)
-        year, quarter = current
-        current = (year + 1, 1) if quarter == 4 else (year, quarter + 1)
-
-    return quarters
-
-
-if not BENCHMARK_START_DATE:
-    raise RuntimeError("Set BENCHMARK_START_DATE, for example 1950.04")
-
-starting_state = wait_for_start_date(BENCHMARK_START_DATE)
-starting_year = get_year(starting_state)
-
-# Select the benchmark AI company rather than assuming company zero.
-BENCHMARK_COMPANY_ID = int(
-    os.environ.get("BENCHMARK_COMPANY_ID", "0")
-)
-
-starting_company = get_benchmark_company(starting_state)
-starting_value = starting_company["value"]
-starting_money = int(starting_company["money"])
-starting_loan = int(starting_company["loan"])
-
-quarter_records = {}
-record_completed_quarter(starting_state, quarter_records)
 
 project_root = Path(__file__).resolve().parents[1]
 playing_skill = (
@@ -491,13 +389,25 @@ playing_skill = (
 
 base_prompt = (
     "You are an expert in OpenTTD, a simulation game about building and managing a transportation empire. "
-    f"Your goal is to maximize the value of your company over {BENCHMARK_YEARS} years while minimizing the cost of the model. "
+    f"Your goal is to maximize the value of your company over 20 years while minimizing the cost of the model. "
     "You have access to a set of tools that allow you to interact with the game. "
     "Use these tools to make decisions and take actions in the game. "
     f"Here is the skill you should use: {playing_skill}"
+    "Please note that the cost of the model will be counted as a cost in the game"
+    f"The current model cost for prompt tokens is {os.environ['AZURE_OPENAI_PROMPT_USD_PER_M']} per million prompt tokens, "
+    f"for completion tokens is {os.environ['AZURE_OPENAI_COMPLETION_USD_PER_M']} per million completion tokens, "
+    f"and for cached tokens is {os.environ['AZURE_OPENAI_CACHED_USD_PER_M']} per million cached tokens. "
+    "The accumulated cost of the model will be multiplied by 1000 and added to the game expenses."
+    "Also, there is a limit of 128 tool calls per message."
 )
+starting_state = mcp_tool("game_state")
+starting_year = int(starting_state["date"].split(".")[0])
+starting_money = int(starting_state["companies"][0]["money"])
+starting_loan = int(starting_state["companies"][0]["loan"])
+starting_value = int(starting_state["companies"][0]["value"])
 
-MAX_HISTORY_TURNS = 6
+BENCHMARK_COMPANY_ID = 0
+MAX_HISTORY_TURNS = 2
 history_turns = []
 messages = [
     {"role": "system", "content": base_prompt},
@@ -508,175 +418,231 @@ cached_tokens_total = 0
 
 mcp_tool("unpause")
 
-for step in range(1000):
-    
-    state = mcp_tool("game_state")
-    record_completed_quarter(state, quarter_records)
+print(f"Starting benchmark at {starting_state['date']}")
+print(f"Starting company value: ${starting_value:,}")
 
-    if elapsed_months(starting_state["date"], state["date"]) >= BENCHMARK_YEARS * 12:
-        mcp_tool("pause")
-        break
-    
-    log_event({
-        "step": "model_request",
-        "model": deployment,
-        "game_date": state.get("date"),
-    })
+try:
+    for step in range(10000):  # Large number; will run until externally stopped or paused
+        
+        state = mcp_tool("game_state")
+        
+        log_event({
+            "step": "model_request",
+            "model": deployment,
+            "game_date": state.get("date"),
+        })
 
-    current_turn = [{
-        "role": "user",
-        "content": json.dumps(state),
-    }]
+        current_turn = [{
+            "role": "user",
+            "content": json.dumps(state),
+        }]
 
-    messages = [{"role": "system", "content": base_prompt}]
-    for turn in history_turns[-MAX_HISTORY_TURNS:]:
-        messages.extend(turn)
-    messages.extend(current_turn)
+        messages = [{"role": "system", "content": base_prompt}]
+        for turn in history_turns[-MAX_HISTORY_TURNS:]:
+            messages.extend(turn)
+        messages.extend(current_turn)
 
-    # for _ in range(6):  # Limit tool-call rounds
-    response = client.chat.completions.create(
-        model=deployment,
-        temperature=0,
-        messages=messages,
-        tools=tools,
-        tool_choice="auto",
-    )
+        response = client.chat.completions.create(
+            model=deployment,
+            temperature=0,
+            messages=messages,
+            tools=tools,
+            tool_choice="auto",
+        )
 
-    # Usage is billed by Azure, independent of OpenTTD.
-    usage = response.usage
-    prompt_tokens = usage.prompt_tokens
-    completion_tokens = usage.completion_tokens
-    cached_tokens = getattr(
-        getattr(usage, "prompt_tokens_details", None),
-        "cached_tokens",
-        0,
-    ) or 0
-    
-    prompt_tokens_total += usage.prompt_tokens
-    completion_tokens_total += usage.completion_tokens
-    cached_tokens_total += (
-        getattr(
+        # Track token usage and costs
+        usage = response.usage
+        prompt_tokens = usage.prompt_tokens
+        completion_tokens = usage.completion_tokens
+        cached_tokens = getattr(
             getattr(usage, "prompt_tokens_details", None),
             "cached_tokens",
             0,
         ) or 0
-    )
-    
-    log_event({
-        "step": "model_response",
-        "model": deployment,
-        "game_date": state.get("date"),
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "cached_tokens": cached_tokens,
-        },
-    })
-
-    allowed = {tool["function"]["name"] for tool in tools}
-    message = response.choices[0].message
-
-    if not message.tool_calls:
-        current_turn.append({
-            "role": "assistant",
-            "content": message.content or "",
+        
+        prompt_tokens_total += prompt_tokens
+        completion_tokens_total += completion_tokens
+        cached_tokens_total += cached_tokens
+        
+        # Calculate cumulative cost
+        prompt_cost = (
+            (prompt_tokens_total - cached_tokens_total)
+            / 1_000_000
+            * float(os.environ["AZURE_OPENAI_PROMPT_USD_PER_M"])
+        )
+        completion_cost = (
+            completion_tokens_total
+            / 1_000_000
+            * float(os.environ["AZURE_OPENAI_COMPLETION_USD_PER_M"])
+        )
+        cached_cost = (
+            cached_tokens_total
+            / 1_000_000
+            * float(os.environ["AZURE_OPENAI_CACHED_USD_PER_M"])
+        )
+        total_cost_usd = prompt_cost + completion_cost + cached_cost
+        
+        # Write model costs to file for poll_finances_benchmark.py
+        write_model_costs(prompt_tokens_total, completion_tokens_total, cached_tokens_total, total_cost_usd)
+        
+        log_event({
+            "step": "model_response",
+            "model": deployment,
+            "game_date": state.get("date"),
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "cached_tokens": cached_tokens,
+            },
+            "cumulative_cost_usd": total_cost_usd,
         })
+
+        allowed = {tool["function"]["name"] for tool in tools}
+        message = response.choices[0].message
+
+        if not message.tool_calls:
+            current_turn.append({
+                "role": "assistant",
+                "content": message.content or "",
+            })
+            history_turns.append(current_turn)
+            history_turns = history_turns[-MAX_HISTORY_TURNS:]
+            time.sleep(10)
+            continue
+
+        # Preserve the assistant's tool-call request in the conversation.
+        current_turn.append(message.model_dump(exclude_none=True))
+
+        # Limit tool calls per turn to avoid Azure OpenAI's 128 limit
+        max_tools_per_turn = 128
+        execution_limit = min(len(message.tool_calls), max_tools_per_turn)
+        calls_to_check = message.tool_calls[:execution_limit]
+
+        if len(calls_to_check) > 50:
+            call_keys = [
+                (
+                    call.function.name,
+                    json.dumps(
+                        json.loads(call.function.arguments),
+                        sort_keys=True,
+                    ),
+                )
+                for call in calls_to_check
+            ]
+            repeat_ratio = 1.0 - len(set(call_keys)) / len(call_keys)
+
+            if repeat_ratio > 0.8:
+                top_call = max(set(call_keys), key=call_keys.count)
+                print(
+                    f"Loop detected: {top_call[0]} with arguments "
+                    f"{top_call[1]} appears {call_keys.count(top_call)} times"
+                )
+                history_turns = []
+                execution_limit = min(execution_limit, 5)
+
+        for index, call in enumerate(message.tool_calls):
+            if index >= execution_limit:
+                result = {
+                    "ok": False,
+                    "error": "Tool call skipped due to the per-turn or loop limit",
+                }
+            elif call.function.name not in allowed:
+                result = {
+                    "ok": False,
+                    "error": f"Tool not allowed: {call.function.name}",
+                }
+                print("Tool call not allowed:", call.function.name)
+            else:
+                result = mcp_tool(
+                    call.function.name,
+                    json.loads(call.function.arguments),
+                )
+                
+
+            current_turn.append({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": json.dumps(result),
+            })
+
+            print("Tool:", call.function.name)
+            print("Result:", json.dumps(result))
+
         history_turns.append(current_turn)
         history_turns = history_turns[-MAX_HISTORY_TURNS:]
-        continue
 
-    # Preserve the assistant's tool-call request in the conversation.
-    current_turn.append(message.model_dump(exclude_none=True))
-
-    for call in message.tool_calls:
-        if call.function.name not in allowed:
-            result = {
-                "ok": False,
-                "error": f"Tool not allowed: {call.function.name}",
-            }
-            print("Tool call not allowed:", call.function.name)
-        else:
-            result = mcp_tool(
-                call.function.name,
-                json.loads(call.function.arguments),
+except KeyboardInterrupt:
+    print("\nBenchmark interrupted by user.")
+except Exception as e:
+    print(f"Benchmark error: {e}")
+    raise
+finally:
+    # Try to get final state
+    try:
+        final_state = mcp_tool("game_state")
+        final_company = next(
+            (c for c in final_state["companies"] if c.get("id") == BENCHMARK_COMPANY_ID),
+            None,
+        )
+        
+        if final_company:
+            final_value = int(final_company["value"])
+            final_money = int(final_company["money"])
+            final_loan = int(final_company["loan"])
+            
+            # Calculate final metrics
+            company_value_change = final_value - starting_value
+            loan_adjusted_cash_flow = (final_money - starting_money) - (final_loan - starting_loan)
+            
+            # Calculate final cost
+            prompt_cost = (
+                (prompt_tokens_total - cached_tokens_total)
+                / 1_000_000
+                * float(os.environ["AZURE_OPENAI_PROMPT_USD_PER_M"])
             )
-
-        current_turn.append({
-            "role": "tool",
-            "tool_call_id": call.id,
-            "content": json.dumps(result),
-        })
-
-        print("Tool:", call.function.name)
-        print("Result:", json.dumps(result))
-
-    history_turns.append(current_turn)
-    history_turns = history_turns[-MAX_HISTORY_TURNS:]
-
-    
-prompt_cost = (
-    (prompt_tokens_total - cached_tokens_total)
-    / 1_000_000
-    * float(os.environ["AZURE_OPENAI_PROMPT_USD_PER_M"])
-)
-completion_cost = (
-    completion_tokens_total
-    / 1_000_000
-    * float(os.environ["AZURE_OPENAI_COMPLETION_USD_PER_M"])
-)
-cached_cost = (
-    cached_tokens_total
-    / 1_000_000
-    * float(os.environ["AZURE_OPENAI_CACHED_USD_PER_M"])
-)
-
-azure_cost_usd = prompt_cost + completion_cost + cached_cost
-
-final_state = mcp_tool("game_state")
-record_completed_quarter(final_state, quarter_records)
-final_company = get_benchmark_company(final_state)
-
-expected_quarters = benchmark_quarters(
-    starting_state["date"],
-    final_state["date"],
-)
-missing_quarters = [
-    quarter for quarter in expected_quarters
-    if quarter not in quarter_records
-]
-if missing_quarters:
-    raise RuntimeError(
-        f"Missing quarterly financial data for: {missing_quarters}"
-    )
-
-# Expenses are signed negative in the GameScript state.
-# These API fields cover recurring income/expenses, not one-off purchases.
-recurring_operating_result = sum(
-    quarter_records[quarter]["income"] + quarter_records[quarter]["expense"]
-    for quarter in expected_quarters
-)
-
-loan_adjusted_cash_flow = (
-    (int(final_company["money"]) - starting_money)
-    - (int(final_company["loan"]) - starting_loan)
-)
-final_value = final_company["value"]
-
-report = {
-    "benchmark_years": BENCHMARK_YEARS,
-    "start_date": starting_state["date"],
-    "end_date": final_state["date"],
-    "start_year": starting_year,
-    "end_year": get_year(final_state),
-    "starting_company_value": starting_value,
-    "ending_company_value": final_value,
-    "company_value_change": final_value - starting_value,
-    "recurring_operating_result": recurring_operating_result,
-    "loan_adjusted_cash_flow": loan_adjusted_cash_flow,
-    "azure_cost_usd": azure_cost_usd,
-}
-
-Path("benchmark/results").mkdir(parents=True, exist_ok=True)
-Path(LOG_DIR / "benchmark.json").write_text(
-    json.dumps(report, indent=2)
-)
+            completion_cost = (
+                completion_tokens_total
+                / 1_000_000
+                * float(os.environ["AZURE_OPENAI_COMPLETION_USD_PER_M"])
+            )
+            cached_cost = (
+                cached_tokens_total
+                / 1_000_000
+                * float(os.environ["AZURE_OPENAI_CACHED_USD_PER_M"])
+            )
+            total_cost_usd = prompt_cost + completion_cost + cached_cost
+            
+            report = {
+                "run_id": RUN_ID,
+                "start_date": starting_state["date"],
+                "end_date": final_state["date"],
+                "start_year": starting_year,
+                "end_year": int(final_state["date"].split(".")[0]),
+                "starting_company_value": starting_value,
+                "ending_company_value": final_value,
+                "company_value_change": company_value_change,
+                "loan_adjusted_cash_flow": loan_adjusted_cash_flow,
+                "total_prompt_tokens": prompt_tokens_total,
+                "total_completion_tokens": completion_tokens_total,
+                "total_cached_tokens": cached_tokens_total,
+                "azure_cost_usd": total_cost_usd,
+                "prompt_cost_usd": prompt_cost,
+                "completion_cost_usd": completion_cost,
+                "cached_cost_usd": cached_cost,
+            }
+            
+            Path("benchmark/results").mkdir(parents=True, exist_ok=True)
+            Path(LOG_DIR / "benchmark.json").write_text(
+                json.dumps(report, indent=2)
+            )
+            
+            print(f"\nBenchmark complete!")
+            print(f"  Start value: ${starting_value:,}")
+            print(f"  End value: ${final_value:,}")
+            print(f"  Change: ${company_value_change:,}")
+            print(f"  Total cost: ${total_cost_usd:.4f}")
+            print(f"  Results: {LOG_DIR / 'benchmark.json'}")
+        else:
+            print("Could not get final company state")
+    except Exception as e:
+        print(f"Error getting final state: {e}")

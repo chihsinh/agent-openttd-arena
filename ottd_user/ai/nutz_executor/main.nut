@@ -7,9 +7,9 @@
  *   NUTZ:bp:<job>:W:<n>                 placed at every road-path tile
  *   NUTZ:bp:<job>:D:fr=<tile>           placed at depot tile
  *
- * Uses the official Pathfinder.Road library (Online Content -> AI
- * Library). The library handles slopes, water (auto-bridge), tunnels,
- * and obstacles end-to-end - replacing our older waypoint walker.
+ * Uses SuperLib RoadBuilder for route construction and Pathfinder.Road
+ * for pathfinding. The libraries handle slopes, water (auto-bridge),
+ * tunnels, and obstacles end-to-end.
  *
  * Cleanup rule: on any phase failure, undo what we built (stations,
  * road, vehicle, depot) AND remove any NUTZ:bp:* signs we own.
@@ -17,11 +17,12 @@
  * API 14, ASCII only.
  */
 
+import("util.superlib", "SuperLib", 13);
+Tile <- SuperLib.Tile;
+
 class NutzExecutorAI extends AIController {
-    /* Pull the official Pathfinder.Road class via the NoAI library
-     * system. Pathfinder.Road v3 internally pulls graph.aystar v4+.
-     * Both must be installed via Online Content -> AI Library. */
-    _PathfinderRoad = import("pathfinder.road", "Road", 3);
+    /* Match RoadAI's SuperLib 13 / Pathfinder.Road 3 dependency versions. */
+    _SuperLib       = SuperLib;
     job_id          = -1;
     eng_choice      = -1;
     stn_a_tile      = -1;
@@ -94,6 +95,22 @@ class NutzExecutorAI extends AIController {
                 ok = AIRoad.BuildRoad(a["from"], a["to"]);
                 break;
 
+            case "build_road_route":
+                if (!AIMap.IsValidTile(a["from"]) ||
+                    !AIMap.IsValidTile(a["to"])) {
+                    return {ok = false, error = "invalid road route endpoint"};
+                }
+                local road_builder = this._SuperLib.RoadBuilder();
+                road_builder.Init(a["from"], a["to"], false, 500);
+                local route_result = road_builder.ConnectTiles();
+                if (route_result != this._SuperLib.RoadBuilder.CONNECT_SUCCEEDED) {
+                    return {
+                        ok = false,
+                        error = "RoadBuilder.ConnectTiles failed with result " + route_result
+                    };
+                }
+                return {ok = true};
+
             case "build_bus_stop":
                 if (!AIMap.IsValidTile(a["tile"]) ||
                     !AIMap.IsValidTile(a["front"])) {
@@ -108,6 +125,57 @@ class NutzExecutorAI extends AIController {
 
             case "build_depot":
                 ok = AIRoad.BuildRoadDepot(a["tile"], a["front"]);
+                break;
+
+            case "expand_bus_stop":
+                if (!AIMap.IsValidTile(a["tile"]) ||
+                    !AIMap.IsValidTile(a["front"])) {
+                    return {ok = false, error = "invalid stop tile"};
+                }
+                ok = AIRoad.BuildRoadStation(
+                    a["tile"], a["front"],
+                    AIRoad.ROADVEHTYPE_BUS,
+                    a["station"]
+                );
+                break;
+
+            case "remove_bus_stop":
+                if (!AIMap.IsValidTile(a["tile"])) {
+                    return {ok = false, error = "invalid stop tile"};
+                }
+                ok = AIRoad.RemoveRoadStation(a["tile"]);
+                break;
+
+            case "remove_depot":
+                if (!AIMap.IsValidTile(a["tile"])) {
+                    return {ok = false, error = "invalid depot tile"};
+                }
+                ok = AIRoad.RemoveRoadDepot(a["tile"]);
+                break;
+
+            case "set_loan":
+                ok = AICompany.SetLoanAmount(a["loan"]);
+                break;
+
+            case "build_road_bridge":
+                if (!AIMap.IsValidTile(a["from"]) ||
+                    !AIMap.IsValidTile(a["to"]) ||
+                    !AIBridge.IsValidBridge(a["bridge_type"])) {
+                    return {ok = false, error = "invalid bridge type or endpoint"};
+                }
+                ok = AIBridge.BuildBridge(
+                    AIVehicle.VT_ROAD,
+                    a["bridge_type"],
+                    a["from"],
+                    a["to"]
+                );
+                break;
+
+            case "build_road_tunnel":
+                if (!AIMap.IsValidTile(a["tile"])) {
+                    return {ok = false, error = "invalid tunnel entrance tile"};
+                }
+                ok = AITunnel.BuildTunnel(AIVehicle.VT_ROAD, a["tile"]);
                 break;
 
             case "buy_bus":
@@ -131,7 +199,7 @@ class NutzExecutorAI extends AIController {
 
             case "add_full_load_order":
                 ok = AIOrder.AppendOrder(
-                    a["vehicle"], a["station"], AIOrder.AIOF_FULL_LOAD
+                    a["vehicle"], a["station"], AIOrder.OF_FULL_LOAD
                 );
                 break;
 
@@ -204,6 +272,7 @@ class NutzExecutorAI extends AIController {
         foreach (id, short_op in headers) {
             local op_args = {
                 RS = ["from", "to"],
+                RT = ["from", "to"],
                 BS = ["tile", "front"],
                 BD = ["tile", "front"],
                 BB = ["depot", "engine"],
@@ -211,11 +280,37 @@ class NutzExecutorAI extends AIController {
                 OF = ["vehicle", "station"],
                 SS = ["vehicle"],
                 SD = ["vehicle"],
-                SV = ["vehicle"]
+                SV = ["vehicle"],
+                ES = ["tile", "front", "station"],
+                RB = ["tile"],
+                RD = ["tile"],
+                LN = ["loan"],
+                BR = ["bridge_type", "from", "to"],
+                TN = ["tile"]
+            };
+
+            local wire_args = {
+                RS = ["f", "t"],
+                RT = ["f", "t"],
+                BS = ["t", "f"],
+                BD = ["t", "f"],
+                BB = ["d", "e"],
+                CL = ["d", "v"],
+                OF = ["v", "s"],
+                SS = ["v"],
+                SD = ["v"],
+                SV = ["v"],
+                ES = ["t", "f", "s"],
+                RB = ["t"],
+                RD = ["t"],
+                LN = ["l"],
+                BR = ["b", "f", "t"],
+                TN = ["t"]
             };
 
             local op_names = {
                 RS = "build_road_segment",
+                RT = "build_road_route",
                 BS = "build_bus_stop",
                 BD = "build_depot",
                 BB = "buy_bus",
@@ -223,7 +318,13 @@ class NutzExecutorAI extends AIController {
                 OF = "add_full_load_order",
                 SS = "start_stop_vehicle",
                 SD = "send_vehicle_to_depot",
-                SV = "sell_vehicle"
+                SV = "sell_vehicle",
+                ES = "expand_bus_stop",
+                RB = "remove_bus_stop",
+                RD = "remove_depot",
+                LN = "set_loan",
+                BR = "build_road_bridge",
+                TN = "build_road_tunnel"
             };
 
             if (!(short_op in op_args)) {
@@ -234,12 +335,13 @@ class NutzExecutorAI extends AIController {
 
             local args = {};
             local complete = true;
-            foreach (key in op_args[short_op]) {
-                if (!(key in params[id])) {
+            foreach (index, key in op_args[short_op]) {
+                local wire_key = wire_args[short_op][index];
+                if (!(wire_key in params[id])) {
                     complete = false;
                     break;
                 }
-                args[key] <- params[id][key];
+                args[key] <- params[id][wire_key];
             }
             if (!complete) continue;
 

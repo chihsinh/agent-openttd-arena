@@ -116,6 +116,19 @@ This handles the setup gotchas (base graphics, admin-port auth, AI/GameScript
 config) so it's download-and-run. Details and manual steps in
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
+To start a dedicated arena from a saved OpenTTD scenario instead:
+
+```bash
+./agent/setup_arena_sc.sh "$HOME/Documents/OpenTTD/scenario/Berlin.scn"
+```
+
+The scenario retains its towns, industries, settings, and selected GameScript.
+The launcher generates an empty-town `Nutz Bridge: scenario_empty` GameScript;
+select it in the Scenario Editor and save the scenario to use the bridge
+without adding towns again. Installing the script does not change the
+GameScript already selected in a scenario. The launcher starts Nutz Executor
+and requires free game and admin ports.
+
 ### 1b. Watch it in a browser (no native client)
 
 The setup script also starts a web dashboard at **http://localhost:8080**. It
