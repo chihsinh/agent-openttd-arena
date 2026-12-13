@@ -56,6 +56,8 @@ Build and validate one route before expanding:
 The available tools may not report stop orientation, passenger acceptance or
 vehicle load. If needed, inspect these in the game rather than assuming them.
 
+If a bus repeatedly travels near a destination but never visits it, suspect a pathfinding loop. Check the stop’s front tile and road connections in both directions. Don’t assume adjacent road tiles connect, or that a successful road-build call proves the stop is reachable. Diagnose the route before adding vehicles or rebuilding it.
+
 ## Mental model
 
 The game is a SUPPLY CHAIN problem. Passengers are produced by RESIDENTIAL
