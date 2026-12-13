@@ -35,12 +35,35 @@ built some sections before it fails. Continue from existing road where
 possible, route around obstacles, or use smaller `build_road_segment` actions.
 Do not retry the same route unchanged unless the map state changed.
 
+## Building and validating a route
+
+Build and validate one route before expanding:
+
+1. Choose two stops near passenger-producing houses, with a depot and a
+   continuous road connection between the stops.
+2. Connect each stop and depot to the road network from its front. Do not
+   point a depot exit at the back of a dead-end stop.
+3. Buy one passenger bus, append orders for the two distinct stations, and
+   start it. `start_stop_vehicle` toggles its state; check the vehicle before
+   calling it again.
+4. Observe the vehicle over time. Confirm that it leaves the depot and reaches
+   both stops, and check passenger demand and profit. Movement and successful
+   order calls alone do not prove passengers were delivered. If the vehicle
+   remains on the same tile, inspect connectivity before adding vehicles.
+5. Add vehicles only after the route works and demand justifies them. Do not
+   repeat a successful construction call without a specific reason.
+
+The available tools may not report stop orientation, passenger acceptance or
+vehicle load. If needed, inspect these in the game rather than assuming them.
+
 ## Mental model
 
 The game is a SUPPLY CHAIN problem. Passengers are produced by RESIDENTIAL
-houses. They appear at any bus station within a 4-tile catchment. Your bus
-picks them up, drives them to another station that ACCEPTS passengers
-(any station does; the score depends on distance + time).
+houses near a station. A bus picks them up and delivers them to a different
+station that accepts passengers; acceptance depends on buildings in its
+catchment. A newly built or unserved station may have no waiting passengers
+yet, so zero waiting alone does not prove there is no demand. Full-load orders
+can leave a bus waiting a long time at a low-demand stop.
 
 Profit equation per bus per year ≈ (passengers carried × distance × payout)
                                     – running cost (fuel + depot)
