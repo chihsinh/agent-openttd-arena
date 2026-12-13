@@ -41,7 +41,7 @@ def write_model_costs(prompt_tokens, completion_tokens, cached_tokens, usd):
 MCP_URL = "http://127.0.0.1:8990/mcp"
 DEFAULT_MCP_TIMEOUT_S = 120
 MCP_TOOL_TIMEOUTS_S = {
-    "build_road_route": 3610,
+    "build_road_route": 1210,
 }
 
 def mcp_tool(name, arguments=None):
@@ -389,7 +389,7 @@ playing_skill = (
 
 base_prompt = (
     "You are an expert in OpenTTD, a simulation game about building and managing a transportation empire. "
-    f"Your goal is to maximize the value of your company over 20 years while minimizing the cost of the model. "
+    f"Your goal is to maximize the value of your company over 10 years while minimizing the cost of the model. "
     "You have access to a set of tools that allow you to interact with the game. "
     "Use these tools to make decisions and take actions in the game. "
     f"Here is the skill you should use: {playing_skill}"

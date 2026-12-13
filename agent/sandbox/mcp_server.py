@@ -302,7 +302,7 @@ EXECUTOR_ACTIONS: dict[str, dict[str, Any]] = {
             "to": "Destination tile index",
         },
         "wire_arguments": {"from": "f", "to": "t"},
-        "timeout_s": 3600.0,
+        "timeout_s": 1200.0,
     },
     "build_bus_stop": {
         "code": "BS",
